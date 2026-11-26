@@ -1,8 +1,14 @@
 {
     "id": "agents",
-    "version": "1.0.10",
+    "version": "1.0.11",
     "name": "AI agents",
     "description": "This package integrates CLI functionalities such as Claude, Codex, Antigravity, OpenCode, and Mistral into a single package.",
+
+    "dependsOn": {
+        "ghcr.io/devcontainers/features/python:1": {
+            "version": "3.12"
+        }
+    },
 
     "containerEnv": {
         "PATH": "/home/vscode/.local/bin:${PATH}"
