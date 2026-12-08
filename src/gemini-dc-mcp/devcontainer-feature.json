@@ -1,6 +1,6 @@
 {
     "id": "gemini-dc-mcp",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "name": "Gemini Desktop Commander MCP",
     "description": "Expose Desktop Commander to Gemini Custom MCP via SuperGateway (stdio -> Streamable HTTP), a Node.js OAuth 2.1 gate, and a Cloudflare Tunnel on your own domain. Runtime data lives in <project>/.gemini-dc-mcp/.",
 
@@ -19,7 +19,7 @@
         "publicHostname": {
             "type": "string",
             "default": "",
-            "description": "Public hostname of your Cloudflare Tunnel, e.g. mcp.example.com. Empty: the one saved by `gemini-dc-mcp setup` (stored in .gemini-dc-mcp/state.json). The tunnel token is never an option: setup stores it in .gemini-dc-mcp/cloudflare.json."
+            "description": "Public hostname of your Cloudflare Tunnel, e.g. mcp.example.com. Empty: the one fixed by `gemini-dc-mcp setup <hostname>`, else detected from the Cloudflare dashboard route to localhost:<authPort>. The tunnel token is never an option: it is asked in the terminal and stored in .gemini-dc-mcp/credentials.json."
         },
         "authPort": {
             "type": "string",

@@ -7,17 +7,17 @@
 // - Tokens are stored hashed in tokens.json so a restart does not log Gemini out.
 //
 // Zero dependencies. env:
-//   GDM_DATA_DIR, GDM_AUTH_PORT, GDM_GATEWAY_PORT, GDM_PUBLIC_URL,
+//   GDM_DATA_DIR, GDM_AUTH_PORT, GDM_GATEWAY_PORT, GDM_HOSTNAME,
 //   GDM_ACCESS_TOKEN_TTL, GDM_REFRESH_TOKEN_TTL, GDM_ALLOWED_REDIRECT_URIS
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync, watch } from 'node:fs';
 import { join } from 'node:path';
+import { resolveHostname } from './public-url.mjs';
 
 const DATA_DIR = process.env.GDM_DATA_DIR;
 const AUTH_PORT = Number(process.env.GDM_AUTH_PORT || 8790);
 const GATEWAY_PORT = Number(process.env.GDM_GATEWAY_PORT || 8791);
-const PUBLIC_URL = (process.env.GDM_PUBLIC_URL || '').replace(/\/+$/, '');
 const ACCESS_TTL = Number(process.env.GDM_ACCESS_TOKEN_TTL || 3600);
 const REFRESH_TTL = Number(process.env.GDM_REFRESH_TOKEN_TTL || 2592000);
 const ALLOWED_REDIRECTS = (process.env.GDM_ALLOWED_REDIRECT_URIS || '')
@@ -25,8 +25,8 @@ const ALLOWED_REDIRECTS = (process.env.GDM_ALLOWED_REDIRECT_URIS || '')
 const CODE_TTL = 300;
 const MCP_PATH = '/mcp';
 
-if (!DATA_DIR || !PUBLIC_URL) {
-  console.error('GDM_DATA_DIR and GDM_PUBLIC_URL are required');
+if (!DATA_DIR) {
+  console.error('GDM_DATA_DIR is required');
   process.exit(2);
 }
 
@@ -48,6 +48,29 @@ try {
     try { loadCredentials(); log('credentials reloaded'); } catch (e) { log('credentials reload failed:', e.message); }
   });
 } catch { /* watch is best effort */ }
+
+// ---- public URL ---------------------------------------------------------------
+// The option / `setup` hostname, else the Cloudflare route (re-checked every few
+// seconds, so a route added in the dashboard is picked up without a restart),
+// else the Host header of the request itself.
+let hostCache = { at: 0, hostname: '' };
+function configuredHostname() {
+  if (Date.now() - hostCache.at > 3000) {
+    let hostname = '';
+    try { ({ hostname } = resolveHostname(DATA_DIR, AUTH_PORT)); } catch { /* keep empty */ }
+    if (hostname !== hostCache.hostname) log(`public URL: ${hostname ? `https://${hostname}` : '(from the Host header)'}`);
+    hostCache = { at: Date.now(), hostname };
+  }
+  return hostCache.hostname;
+}
+
+function publicUrlFor(req) {
+  const configured = configuredHostname();
+  if (configured) return `https://${configured}`;
+  const host = String(req.headers.host || `127.0.0.1:${AUTH_PORT}`);
+  const https = req.headers['x-forwarded-proto'] === 'https' || String(req.headers['cf-visitor'] || '').includes('https');
+  return `${https ? 'https' : 'http'}://${host}`;
+}
 
 // ---- token store ------------------------------------------------------------
 const sha256 = (s) => createHash('sha256').update(s).digest();
@@ -171,7 +194,7 @@ function redirectWith(res, redirectUri, params) {
 }
 
 // ---- metadata ---------------------------------------------------------------
-const authServerMetadata = () => ({
+const authServerMetadata = (PUBLIC_URL) => ({
   issuer: PUBLIC_URL,
   authorization_endpoint: `${PUBLIC_URL}/authorize`,
   token_endpoint: `${PUBLIC_URL}/token`,
@@ -184,7 +207,7 @@ const authServerMetadata = () => ({
   authorization_response_iss_parameter_supported: true,
 });
 
-const protectedResourceMetadata = () => ({
+const protectedResourceMetadata = (PUBLIC_URL) => ({
   resource: `${PUBLIC_URL}${MCP_PATH}`,
   authorization_servers: [PUBLIC_URL],
   bearer_methods_supported: ['header'],
@@ -241,6 +264,7 @@ ${hidden}
 }
 
 async function handleAuthorize(req, res, url) {
+  const PUBLIC_URL = url.origin;
   const p = req.method === 'POST' ? await readParams(req) : url.searchParams;
   const problem = authorizeRequestProblem(p);
   if (problem?.fatal) return send(res, 400, `Authorization request rejected: ${problem.fatal}`);
@@ -335,6 +359,7 @@ async function handleToken(req, res) {
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'authorization']);
 
 function handleMcp(req, res, url) {
+  const PUBLIC_URL = url.origin;
   const auth = String(req.headers.authorization || '');
   const token = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
   if (!token || !validAccessToken(token)) {
@@ -375,16 +400,16 @@ function handleMcp(req, res, url) {
 const server = http.createServer(async (req, res) => {
   res.setTimeout(0);
   let url;
-  try { url = new URL(req.url, PUBLIC_URL); } catch { return send(res, 400, 'bad request'); }
+  try { url = new URL(req.url, publicUrlFor(req)); } catch { return send(res, 400, 'bad request'); }
   const path = url.pathname;
   try {
     if (path === MCP_PATH || path.startsWith(`${MCP_PATH}/`)) return handleMcp(req, res, url);
     if (path === '/.well-known/oauth-protected-resource' || path === `/.well-known/oauth-protected-resource${MCP_PATH}`) {
-      return send(res, 200, protectedResourceMetadata(), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' });
+      return send(res, 200, protectedResourceMetadata(url.origin), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' });
     }
     if (path === '/.well-known/oauth-authorization-server' || path === `/.well-known/oauth-authorization-server${MCP_PATH}`
         || path === '/.well-known/openid-configuration') {
-      return send(res, 200, authServerMetadata(), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' });
+      return send(res, 200, authServerMetadata(url.origin), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' });
     }
     if (path === '/authorize' && (req.method === 'GET' || req.method === 'POST')) return await handleAuthorize(req, res, url);
     if (path === '/token') return await handleToken(req, res);
@@ -408,7 +433,8 @@ setInterval(() => {
 
 server.listen(AUTH_PORT, '127.0.0.1', () => {
   log(`auth gate listening on 127.0.0.1:${AUTH_PORT} -> SuperGateway 127.0.0.1:${GATEWAY_PORT}`);
-  log(`issuer ${PUBLIC_URL}, MCP endpoint ${PUBLIC_URL}${MCP_PATH}`);
+  const h = configuredHostname();
+  log(h ? `issuer https://${h}, MCP endpoint https://${h}${MCP_PATH}` : 'public URL not known yet: waiting for a Cloudflare route to this port');
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

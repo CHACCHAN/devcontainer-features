@@ -63,7 +63,28 @@ RUN_DIR="$DATA_DIR/run"
 
 state_get() { "$NODE" "$LIB_DIR/state.mjs" get "$DATA_DIR" "$1"; }
 public_url() { state_get publicUrl 2>/dev/null || true; }
-tunnel_configured() { [ -n "$(public_url)" ] && [ -n "$(state_get tunnelToken 2>/dev/null || true)" ]; }
+tunnel_configured() { [ -n "$(state_get tunnelToken 2>/dev/null || true)" ]; }
+
+# The public hostname comes from the Cloudflare route once cloudflared has
+# connected; wait a little for it after (re)starting the tunnel.
+wait_public_url() {
+    local i
+    for i in $(seq 1 20); do
+        [ -n "$(public_url)" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+route_hint() {
+    cat <<EOF
+Cloudflare ダッシュボードで、このトンネルに Public Hostname（ルート）を追加してください:
+  Hostname : 例 mcp.example.com
+  Path     : （空欄）
+  Service  : HTTP  localhost:$GDM_AUTH_PORT
+追加すると数秒で自動的に反映されます（再起動は不要）。確認: gemini-dc-mcp info
+EOF
+}
 
 ensure_data() {
     umask 077
@@ -102,9 +123,6 @@ run_gateway() {
 run_auth() {
     export GDM_DATA_DIR="$DATA_DIR" GDM_AUTH_PORT GDM_GATEWAY_PORT GDM_ACCESS_TOKEN_TTL \
         GDM_REFRESH_TOKEN_TTL GDM_ALLOWED_REDIRECT_URIS
-    GDM_PUBLIC_URL="$(public_url)"
-    [ -n "$GDM_PUBLIC_URL" ] || GDM_PUBLIC_URL="http://127.0.0.1:$GDM_AUTH_PORT"   # until `setup`
-    export GDM_PUBLIC_URL
     while :; do
         "$NODE" "$LIB_DIR/auth-server.mjs" || true
         echo "[$(date -Is)] auth gate exited; restarting in 3s"
@@ -121,7 +139,7 @@ run_tunnel() {
     cf="$(command -v cloudflared || echo /usr/local/bin/cloudflared)"
     token="$(state_get tunnelToken)"
     while :; do
-        echo "[$(date -Is)] starting Cloudflare Tunnel: $(public_url) -> 127.0.0.1:$GDM_AUTH_PORT"
+        echo "[$(date -Is)] starting Cloudflare Tunnel -> 127.0.0.1:$GDM_AUTH_PORT"
         # the token goes through the environment, not the command line (ps)
         TUNNEL_TOKEN="$token" "$cf" tunnel --no-autoupdate run || true
         echo "[$(date -Is)] cloudflared exited; restarting in 10s"
@@ -163,10 +181,13 @@ cmd_start() {
     echo "gemini-dc-mcp: data in $DATA_DIR"
     for c in $(wanted "$@"); do start_component "$c"; done
     echo
-    if tunnel_configured; then
-        echo "Connector URL: $(public_url)/mcp  (credentials: gemini-dc-mcp info)"
-    else
+    local url; url="$(public_url)"
+    if ! tunnel_configured; then
         echo "Cloudflare Tunnel is not configured yet. Run: gemini-dc-mcp setup"
+    elif [ -n "$url" ]; then
+        echo "Connector URL: $url/mcp  (credentials: gemini-dc-mcp info)"
+    else
+        echo "Waiting for a Cloudflare route to localhost:$GDM_AUTH_PORT (gemini-dc-mcp info)"
     fi
 }
 
@@ -197,7 +218,8 @@ cmd_status() {
     done
     echo "  gateway /healthz: $(http_status "http://127.0.0.1:$GDM_GATEWAY_PORT/healthz")"
     echo "  auth    /healthz: $(http_status "http://127.0.0.1:$GDM_AUTH_PORT/healthz")"
-    echo "  public URL: $(public_url)${GDM_HOSTNAME:+ (publicHostname option)}"
+    local url; url="$(public_url)"
+    echo "  public URL: ${url:-(unknown: no Cloudflare route to localhost:$GDM_AUTH_PORT yet)}${url:+ (from: $(state_get hostnameSource 2>/dev/null))}"
     tunnel_configured || echo "  tunnel: not configured (gemini-dc-mcp setup)"
 }
 
@@ -211,11 +233,17 @@ Cloudflare Tunnel が未設定です。
 1. Cloudflare ダッシュボード → Zero Trust → Networks → Tunnels でトンネルを作成
    （コネクタは Cloudflared）
 2. 表示されたトークン（eyJ で始まる長い文字列）をコピー
-3. Public Hostname を追加: 例 mcp.example.com → Service: HTTP  localhost:$GDM_AUTH_PORT
-4. コンテナ内で: gemini-dc-mcp setup
+3. Public Hostname を追加: 例 mcp.example.com、Path は空欄 → Service: HTTP  localhost:$GDM_AUTH_PORT
+4. コンテナ内で: gemini-dc-mcp setup（トークンだけ聞かれます）
 
 データ: $DATA_DIR
 EOF
+        return
+    fi
+    if [ -z "$url" ]; then
+        route_hint
+        echo
+        echo "データ: $DATA_DIR"
         return
     fi
     cat <<EOF
@@ -228,38 +256,37 @@ Gemini Custom MCP の設定値
   Authorization URL: $url/authorize
   Token URL        : $url/token
 
-Cloudflare Tunnel: $url -> 127.0.0.1:$GDM_AUTH_PORT
+Cloudflare Tunnel: $url -> 127.0.0.1:$GDM_AUTH_PORT（ホスト名: $(state_get hostnameSource)）
 データ: $DATA_DIR
 EOF
 }
 
+# setup [hostname]: the hostname is optional; without it, the one routed to
+# localhost:<authPort> in the Cloudflare dashboard is used.
 cmd_setup() {
     ensure_data
     local host="${1:-}" token="${GDM_TUNNEL_TOKEN:-}"
-    if [ -z "$host" ]; then
-        if [ -n "$GDM_HOSTNAME" ]; then
-            host="$GDM_HOSTNAME"
-        else
-            read -r -p "公開ホスト名 (例: mcp.example.com): " host
-        fi
-    fi
     if [ -z "$token" ]; then
-        read -r -s -p "トンネルトークン (入力は表示されません): " token
+        read -r -s -p "トンネルトークン (eyJ...、入力は表示されません): " token
         echo
     fi
     save_tunnel "$host" "$token"
 }
 
-save_tunnel() { # <hostname> <token>
+save_tunnel() { # <hostname or ""> <token>
     printf '%s' "$2" | "$NODE" "$LIB_DIR/state.mjs" set-tunnel "$DATA_DIR" "$1" || return 1
     echo "saved to $DATA_DIR/credentials.json"
     cmd_stop auth tunnel >/dev/null
-    cmd_start gateway auth tunnel
+    cmd_start gateway auth tunnel >/dev/null
+    echo "Cloudflare に接続しています..."
+    wait_public_url || true
+    echo
+    cmd_info
 }
 
-# Asked from the shell hook when a terminal opens: if the tunnel is not set up,
-# ask for the hostname and token right there. Empty input skips until the
-# container restarts. Only one terminal asks at a time.
+# Asked from the shell hook when a terminal opens: if the tunnel token is not
+# saved yet, ask for it right there. Empty input skips until the container
+# restarts. Only one terminal asks at a time.
 cmd_prompt_setup() {
     [ -t 0 ] && [ -t 1 ] || return 0
     [ -z "${VSCODE_RESOLVING_ENVIRONMENT:-}" ] || return 0
@@ -273,22 +300,14 @@ cmd_prompt_setup() {
         tunnel_configured && return 0
     fi
 
-    local host="$GDM_HOSTNAME" token=""
+    local token=""
     echo
-    echo "gemini-dc-mcp: Cloudflare Tunnel が未設定です（何も入力せず Enter でスキップ）"
+    echo "gemini-dc-mcp: Cloudflare Tunnel のトークンが未設定です（何も入力せず Enter でスキップ）"
     echo "  トンネルの作り方: gemini-dc-mcp info"
-    if [ -z "$host" ]; then
-        read -r -p "  公開ホスト名 (例: mcp.example.com): " host || host=""
-        [ -n "$host" ] || { : > "$skip"; echo "  スキップしました（あとで: gemini-dc-mcp setup）"; return 0; }
-    else
-        echo "  公開ホスト名: $host (publicHostname option)"
-    fi
     read -r -s -p "  トンネルトークン (eyJ...、入力は表示されません): " token || token=""
     echo
     [ -n "$token" ] || { : > "$skip"; echo "  スキップしました（あとで: gemini-dc-mcp setup）"; return 0; }
-    save_tunnel "$host" "$token" || { echo "  保存できませんでした。gemini-dc-mcp setup でやり直してください"; return 0; }
-    echo
-    cmd_info
+    save_tunnel "" "$token" || { echo "  保存できませんでした。gemini-dc-mcp setup でやり直してください"; return 0; }
 }
 
 cmd_logs() {
@@ -313,7 +332,8 @@ usage: gemini-dc-mcp <command> [component...]
   stop [c...]          stop components
   restart [c...]       stop then start
   status               process and health status
-  setup [hostname]     save the Cloudflare Tunnel hostname and token, then (re)start
+  setup [hostname]     save the Cloudflare Tunnel token, then (re)start; the hostname
+                       defaults to the dashboard route to localhost:<authPort>
   info                 connector settings for Gemini (URL, client ID/secret, password)
   logs [c...]          follow logs
   reset-credentials    regenerate client secret and password, revoke tokens

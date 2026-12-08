@@ -26,25 +26,33 @@ Cloudflare で管理しているドメインが必要です。
 
 1. Cloudflare ダッシュボード → Zero Trust → Networks → Tunnels で、トンネルを作成する（コネクタは Cloudflared）
 2. 表示されたトークン（`eyJ` で始まる長い文字列）をコピーする。インストール手順のコマンドは実行しなくてよい
-3. Public Hostname を追加する: 例 `mcp.example.com` → Service `HTTP` / `localhost:8790`
+3. Public Hostname（ルート）を追加する
 
-### 2. コンテナで設定する（初回だけ）
+| 項目 | 値 |
+| --- | --- |
+| Hostname | 例: `mcp.example.com` |
+| Path | 空欄 |
+| Service | Type `HTTP`、URL `localhost:8790` |
 
-コンテナが起動したあとにターミナルを開くと、未設定なら公開ホスト名とトークンを聞かれるので、そのまま入力します（`publicHostname` オプションを指定していればトークンだけ聞かれます）。
+### 2. コンテナでトークンを入力する（初回だけ）
+
+コンテナが起動したあとにターミナルを開くと、トークンが未設定なら入力を求められるので、貼り付けます。
 
 ```
-gemini-dc-mcp: Cloudflare Tunnel が未設定です（何も入力せず Enter でスキップ）
-  公開ホスト名 (例: mcp.example.com): mcp.example.com
+gemini-dc-mcp: Cloudflare Tunnel のトークンが未設定です（何も入力せず Enter でスキップ）
   トンネルトークン (eyJ...、入力は表示されません):
 ```
 
-何も入力せず Enter を押すとスキップし、そのコンテナが動いている間は聞かれません。あとから設定するときや設定し直すときは、次のコマンドを使います。
+ドメインは入力しなくてかまいません。cloudflared が受け取ったルート設定から、`localhost:8790` に向いているホスト名を自動で使います。ルートをあとから追加しても、数秒で反映されます（再起動は不要）。
+
+何も入力せず Enter を押すとスキップし、そのコンテナが動いている間は聞かれません。あとから設定するときや、トークンを変えるときは次のコマンドを使います。
 
 ```sh
-gemini-dc-mcp setup mcp.example.com    # トークンを聞かれるので貼り付ける
+gemini-dc-mcp setup                     # トークンを聞かれるので貼り付ける
+gemini-dc-mcp setup mcp.example.com     # ホスト名を固定したいとき（自動検出より優先）
 ```
 
-ホスト名は `.gemini-dc-mcp/state.json`、トークンは `.gemini-dc-mcp/credentials.json` に保存されるので、以後はコンテナを起動するたびに自動でつながります。リビルドしても設定し直す必要はありません。
+トークンは `.gemini-dc-mcp/credentials.json`、ホスト名は `.gemini-dc-mcp/state.json` に保存されるので、以後はコンテナを起動するたびに自動でつながります。リビルドしても設定し直す必要はありません。
 
 ### 3. Gemini に登録する
 
@@ -56,8 +64,8 @@ gemini-dc-mcp setup mcp.example.com    # トークンを聞かれるので貼り
 
 | コマンド | 内容 |
 | --- | --- |
-| `gemini-dc-mcp setup [ホスト名]` | Cloudflare Tunnel のホスト名とトークンを保存して起動し直す。`GDM_TUNNEL_TOKEN` 環境変数でトークンを渡すこともできる |
-| `gemini-dc-mcp info` | Gemini に入力する値を表示（未設定ならトンネルの作り方を表示） |
+| `gemini-dc-mcp setup [ホスト名]` | Cloudflare Tunnel のトークンを保存して起動し直す。ホスト名を省くとルート設定から自動検出。`GDM_TUNNEL_TOKEN` 環境変数でトークンを渡すこともできる |
+| `gemini-dc-mcp info` | Gemini に入力する値を表示（未設定ならトンネルやルートの作り方を表示） |
 | `gemini-dc-mcp status` | 各プロセスの状態とヘルスチェック |
 | `gemini-dc-mcp logs [gateway\|auth\|tunnel]` | ログを追いかけて表示 |
 | `gemini-dc-mcp start` / `stop` / `restart` `[component...]` | 起動・停止・再起動（省略時は 3 つすべて） |
@@ -72,7 +80,7 @@ gemini-dc-mcp setup mcp.example.com    # トークンを聞かれるので貼り
 | パス | 内容 |
 | --- | --- |
 | `credentials.json` | クライアント ID、クライアントシークレット、認可画面のパスワード（初回に自動生成）、Cloudflare Tunnel のトークン（`setup` で保存）。権限 600 |
-| `state.json` | 公開ホスト名と公開 URL |
+| `state.json` | `setup` で固定したホスト名、自動検出したホスト名 |
 | `tokens.json` | 発行済みトークンのハッシュ。再起動しても Gemini の再ログインは不要 |
 | `logs/` | `gateway.log`、`auth.log`、`tunnel.log` |
 | `run/` | PID ファイル |
@@ -82,7 +90,7 @@ gemini-dc-mcp setup mcp.example.com    # トークンを聞かれるので貼り
 | オプション | 既定値 | 内容 |
 | --- | --- | --- |
 | `autoStart` | `true` | コンテナ起動のたびに自動で立ち上げる |
-| `publicHostname` | `""` | 公開ホスト名（例: `mcp.example.com`）。空なら `setup` で保存したものを使う。トークンはオプションにしない（`setup` で保存する） |
+| `publicHostname` | `""` | 公開ホスト名（例: `mcp.example.com`）。空なら `setup` で固定したもの、それもなければ Cloudflare のルート設定から自動検出。トークンはオプションにしない |
 | `authPort` | `8790` | OAuth ゲートのポート。Cloudflare の Public Hostname はここに向ける |
 | `gatewayPort` | `8791` | SuperGateway のポート |
 | `sessionTimeout` | `1800000` | MCP セッションの無通信タイムアウト（ミリ秒）。セッションごとに Desktop Commander が 1 つ動く |

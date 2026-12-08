@@ -1,17 +1,19 @@
 // Manage <project>/.gemini-dc-mcp/: .gitignore, credentials.json (OAuth client,
-// password, Cloudflare Tunnel token), state.json (public hostname).
+// password, Cloudflare Tunnel token), state.json (public hostname, see public-url.mjs).
 //
 // usage:
 //   node state.mjs init <dataDir>          create missing files, settle the hostname
 //   node state.mjs get <dataDir> <key>     print one value (hostname, publicUrl,
 //                                          clientId, clientSecret, password, tunnelToken)
-//   node state.mjs set-tunnel <dataDir> <hostname>   token on stdin
+//   node state.mjs set-tunnel <dataDir> [hostname]   token on stdin; no hostname:
+//                                          detect it from the Cloudflare route
 //   node state.mjs reset-credentials <dataDir>
 //
-// env: GDM_HOSTNAME (the publicHostname option; wins over the saved one)
+// env: GDM_HOSTNAME (the publicHostname option), GDM_AUTH_PORT
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
+import { resolveHostname } from './public-url.mjs';
 
 const [cmd, dataDir, key] = process.argv.slice(2);
 if (!cmd || !dataDir) {
@@ -65,21 +67,16 @@ function init() {
     chmodSync(paths.credentials, 0o600);
   }
 
-  // Public hostname of the Cloudflare Tunnel: option > saved by `setup`.
   const state = readJson(paths.state) || {};
-  const hostname = process.env.GDM_HOSTNAME || state.hostname || '';
-  const next = {
-    hostname,
-    publicUrl: hostname ? `https://${hostname}` : '',
-    createdAt: state.createdAt || new Date().toISOString(),
-  };
-  if (JSON.stringify(next) !== JSON.stringify(state)) writeJson(paths.state, next);
+  if (!state.createdAt) writeJson(paths.state, { ...state, createdAt: new Date().toISOString() });
 }
+
+const AUTH_PORT = Number(process.env.GDM_AUTH_PORT || 8790);
 
 function setTunnel() {
   init();
   const hostname = (key || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase();
-  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(hostname)) {
+  if (hostname && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(hostname)) {
     console.error(`invalid hostname: ${key}`);
     process.exit(1);
   }
@@ -90,14 +87,16 @@ function setTunnel() {
   }
   const creds = readJson(paths.credentials) || {};
   writeJson(paths.credentials, { ...creds, tunnelToken: token });
-  const state = readJson(paths.state) || {};
-  writeJson(paths.state, { ...state, hostname, publicUrl: `https://${hostname}` });
+  const { publicUrl, ...state } = readJson(paths.state) || {};
+  if (hostname) state.hostname = hostname; else delete state.hostname;
+  writeJson(paths.state, state);
 }
 
 function get() {
   const creds = readJson(paths.credentials) || {};
   const state = readJson(paths.state) || {};
-  const all = { ...state, ...creds };
+  const { hostname, source } = resolveHostname(dataDir, AUTH_PORT);
+  const all = { ...state, ...creds, hostname, hostnameSource: source, publicUrl: hostname ? `https://${hostname}` : '' };
   if (!(key in all)) {
     console.error(`unknown or unset key: ${key}`);
     process.exit(1);
