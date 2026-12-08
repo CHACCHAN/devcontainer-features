@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# gemini-dc-mcp: Desktop Commander -> SuperGateway -> OAuth gate -> Serveo
+set -euo pipefail
+
+SHARE_DIR=/usr/local/share/gemini-dc-mcp
+LIB_DIR="$SHARE_DIR/lib"
+# shellcheck source=/dev/null
+[ -f "$SHARE_DIR/feature.env" ] && . "$SHARE_DIR/feature.env"
+
+: "${GDM_AUTOSTART:=true}" "${GDM_SUBDOMAIN:=}" "${GDM_TUNNEL_HOST:=serveo.net}" "${GDM_TUNNEL_PORT:=22}"
+: "${GDM_AUTH_PORT:=8790}" "${GDM_GATEWAY_PORT:=8791}" "${GDM_SESSION_TIMEOUT:=1800000}"
+: "${GDM_ACCESS_TOKEN_TTL:=3600}" "${GDM_REFRESH_TOKEN_TTL:=2592000}" "${GDM_ALLOWED_REDIRECT_URIS:=}"
+: "${GDM_DATA_DIR:=.gemini-dc-mcp}"
+: "${GDM_NODE_BIN:=}" "${GDM_SUPERGATEWAY_ENTRY:=}" "${GDM_DC_ENTRY:=}"
+export GDM_SUBDOMAIN GDM_TUNNEL_HOST
+
+COMPONENTS=(gateway auth tunnel)
+
+die() { echo "gemini-dc-mcp: $*" >&2; exit 1; }
+
+node_bin() {
+    if [ -n "$GDM_NODE_BIN" ] && [ -x "$GDM_NODE_BIN" ]; then echo "$GDM_NODE_BIN"; return; fi
+    command -v node 2>/dev/null || { [ -x /usr/local/share/nvm/current/bin/node ] && echo /usr/local/share/nvm/current/bin/node; } \
+        || die "node not found"
+}
+NODE="$(node_bin)"
+
+# postStartCommand passes ${containerWorkspaceFolder}: that is the project root.
+# (Ignore it if the CLI ever leaves the variable unexpanded.)
+if [ "${1:-}" = "autostart" ] && [ -n "${2:-}" ] && [ -d "${2}" ]; then
+    case "$2" in *'${'*) ;; *) GEMINI_DC_MCP_PROJECT_ROOT="$2" ;; esac
+fi
+
+# Project root: workspace folder (autostart) / env > nearest ancestor holding
+# the data dir (manual runs from anywhere in the project) > git top-level > $PWD
+resolve_project_root() {
+    if [ -n "${GEMINI_DC_MCP_PROJECT_ROOT:-}" ]; then echo "$GEMINI_DC_MCP_PROJECT_ROOT"; return; fi
+    case "$GDM_DATA_DIR" in /*) dirname "$GDM_DATA_DIR"; return ;; esac
+    local d="$PWD"
+    while [ "$d" != "/" ]; do
+        [ -d "$d/$GDM_DATA_DIR" ] && { echo "$d"; return; }
+        d="$(dirname "$d")"
+    done
+    git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || echo "$PWD"
+}
+PROJECT_ROOT="$(cd "$(resolve_project_root)" && pwd)"
+case "$GDM_DATA_DIR" in
+    /*) DATA_DIR="$GDM_DATA_DIR" ;;
+    *) DATA_DIR="$PROJECT_ROOT/$GDM_DATA_DIR" ;;
+esac
+export GEMINI_DC_MCP_PROJECT_ROOT="$PROJECT_ROOT"
+LOG_DIR="$DATA_DIR/logs"
+RUN_DIR="$DATA_DIR/run"
+SSH_KEY="$DATA_DIR/ssh/id_ed25519"
+
+state_get() { "$NODE" "$LIB_DIR/state.mjs" get "$DATA_DIR" "$1"; }
+
+ensure_data() {
+    umask 077
+    "$NODE" "$LIB_DIR/state.mjs" init "$DATA_DIR"
+    if [ ! -f "$SSH_KEY" ]; then
+        ssh-keygen -q -t ed25519 -N '' -C "gemini-dc-mcp@$(state_get subdomain)" -f "$SSH_KEY"
+    fi
+}
+
+pid_of() { cat "$RUN_DIR/$1.pid" 2>/dev/null || true; }
+is_running() {
+    local pid; pid="$(pid_of "$1")"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# ---- component loops (run in their own session; restarted on exit) -----------
+run_gateway() {
+    cd "$PROJECT_ROOT"
+    local sg="$GDM_SUPERGATEWAY_ENTRY" dc="$GDM_DC_ENTRY"
+    [ -f "$sg" ] || sg="$(npm root -g)/supergateway/dist/index.js"
+    [ -f "$dc" ] || dc="$(npm root -g)/@wonderwhy-er/desktop-commander/dist/index.js"
+    while :; do
+        echo "[$(date -Is)] starting SuperGateway on 127.0.0.1:$GDM_GATEWAY_PORT (cwd $PROJECT_ROOT)"
+        "$NODE" "$sg" \
+            --stdio "'$NODE' '$dc'" \
+            --outputTransport streamableHttp \
+            --host 127.0.0.1 \
+            --port "$GDM_GATEWAY_PORT" \
+            --streamableHttpPath /mcp \
+            --stateful \
+            --sessionTimeout "$GDM_SESSION_TIMEOUT" \
+            --healthEndpoint /healthz \
+            --logLevel info || true
+        echo "[$(date -Is)] SuperGateway exited; restarting in 3s"
+        sleep 3
+    done
+}
+
+run_auth() {
+    export GDM_DATA_DIR="$DATA_DIR" GDM_AUTH_PORT GDM_GATEWAY_PORT GDM_ACCESS_TOKEN_TTL \
+        GDM_REFRESH_TOKEN_TTL GDM_ALLOWED_REDIRECT_URIS
+    GDM_PUBLIC_URL="$(state_get publicUrl)"
+    export GDM_PUBLIC_URL
+    while :; do
+        "$NODE" "$LIB_DIR/auth-server.mjs" || true
+        echo "[$(date -Is)] auth gate exited; restarting in 3s"
+        sleep 3
+    done
+}
+
+run_tunnel() {
+    local sub; sub="$(state_get subdomain)"
+    while :; do
+        echo "[$(date -Is)] opening tunnel https://$sub.$GDM_TUNNEL_HOST -> 127.0.0.1:$GDM_AUTH_PORT"
+        ssh -T -n \
+            -p "$GDM_TUNNEL_PORT" \
+            -i "$SSH_KEY" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=accept-new \
+            -o UserKnownHostsFile="$DATA_DIR/ssh/known_hosts" \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -o ExitOnForwardFailure=yes \
+            -R "$sub:80:127.0.0.1:$GDM_AUTH_PORT" \
+            "$GDM_TUNNEL_HOST" || true
+        echo "[$(date -Is)] tunnel closed; reconnecting in 10s"
+        sleep 10
+    done
+}
+
+start_component() {
+    local name="$1"
+    if is_running "$name"; then echo "  $name: already running (pid $(pid_of "$name"))"; return; fi
+    setsid "$0" "_run" "$name" >>"$LOG_DIR/$name.log" 2>&1 </dev/null &
+    echo $! >"$RUN_DIR/$name.pid"
+    echo "  $name: started (pid $!)"
+}
+
+stop_component() {
+    local name="$1" pid; pid="$(pid_of "$name")"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 0.3; done
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        echo "  $name: stopped"
+    else
+        echo "  $name: not running"
+    fi
+    rm -f "$RUN_DIR/$name.pid"
+}
+
+wanted() {
+    if [ $# -eq 0 ]; then printf '%s\n' "${COMPONENTS[@]}"; return; fi
+    for c in "$@"; do
+        case " ${COMPONENTS[*]} " in *" $c "*) echo "$c" ;; *) die "unknown component: $c (gateway|auth|tunnel)" ;; esac
+    done
+}
+
+cmd_start() {
+    wanted "$@" >/dev/null
+    ensure_data
+    echo "gemini-dc-mcp: data in $DATA_DIR"
+    for c in $(wanted "$@"); do start_component "$c"; done
+    echo
+    echo "Connector URL: $(state_get publicUrl)/mcp  (credentials: gemini-dc-mcp info)"
+}
+
+cmd_stop() {
+    [ -d "$RUN_DIR" ] || { echo "gemini-dc-mcp: not initialised in $PROJECT_ROOT"; return; }
+    wanted "$@" >/dev/null
+    local list; list="$(wanted "$@")"
+    # stop the tunnel first so nothing reaches a half-stopped stack
+    for c in tunnel auth gateway; do
+        grep -qx "$c" <<<"$list" && stop_component "$c"
+    done
+    return 0
+}
+
+http_status() {
+    "$NODE" -e '
+      const http = require("http");
+      const req = http.get(process.argv[1], { timeout: 3000 }, (r) => { console.log(r.statusCode); r.resume(); });
+      req.on("error", () => console.log("down"));
+      req.on("timeout", () => { req.destroy(); });
+    ' "$1"
+}
+
+cmd_status() {
+    [ -d "$DATA_DIR" ] || die "not initialised: $DATA_DIR (run: gemini-dc-mcp start)"
+    for c in "${COMPONENTS[@]}"; do
+        if is_running "$c"; then echo "  $c: running (pid $(pid_of "$c"))"; else echo "  $c: stopped"; fi
+    done
+    echo "  gateway /healthz: $(http_status "http://127.0.0.1:$GDM_GATEWAY_PORT/healthz")"
+    echo "  auth    /healthz: $(http_status "http://127.0.0.1:$GDM_AUTH_PORT/healthz")"
+    echo "  public URL: $(state_get publicUrl)"
+}
+
+cmd_info() {
+    [ -f "$DATA_DIR/credentials.json" ] || ensure_data
+    local url; url="$(state_get publicUrl)"
+    cat <<EOF
+Gemini Custom MCP の設定値
+  Server URL     : $url/mcp
+  Client ID      : $(state_get clientId)
+  Client Secret  : $(state_get clientSecret)
+  認可画面パスワード: $(state_get password)
+
+  Authorization URL: $url/authorize
+  Token URL        : $url/token
+
+Serveo（固定サブドメイン: $(state_get subdomain)）
+  このサブドメインを予約するには、次の公開鍵を https://console.serveo.net/ssh/keys に登録してください:
+  $(cat "$SSH_KEY.pub" 2>/dev/null || echo "(未生成: gemini-dc-mcp start を実行)")
+
+データ: $DATA_DIR
+EOF
+}
+
+cmd_logs() {
+    local names=("$@")
+    [ ${#names[@]} -gt 0 ] || names=("${COMPONENTS[@]}")
+    local files=()
+    for c in "${names[@]}"; do wanted "$c" >/dev/null; files+=("$LOG_DIR/$c.log"); done
+    tail -n 50 -F "${files[@]}"
+}
+
+cmd_reset_credentials() {
+    "$NODE" "$LIB_DIR/state.mjs" reset-credentials "$DATA_DIR"
+    echo "credentials regenerated and all tokens revoked. Update the connector in Gemini:"
+    cmd_info
+}
+
+usage() {
+    cat <<EOF
+usage: gemini-dc-mcp <command> [component...]
+
+  start [c...]         start components (gateway auth tunnel)
+  stop [c...]          stop components
+  restart [c...]       stop then start
+  status               process and health status
+  info                 connector settings for Gemini (URL, client ID/secret, password)
+  logs [c...]          follow logs
+  reset-credentials    regenerate client secret and password, revoke tokens
+
+project root: $PROJECT_ROOT
+data dir    : $DATA_DIR
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    restart) cmd_stop "$@"; cmd_start "$@" ;;
+    status) cmd_status ;;
+    info) cmd_info ;;
+    logs) cmd_logs "$@" ;;
+    reset-credentials) cmd_reset_credentials ;;
+    autostart)
+        if [ "$GDM_AUTOSTART" = "true" ]; then
+            # never fail the container start because of the tunnel stack
+            cmd_start || echo "gemini-dc-mcp: autostart failed (see 'gemini-dc-mcp status')" >&2
+        fi
+        ;;
+    _run)
+        case "${1:-}" in
+            gateway) run_gateway ;;
+            auth) run_auth ;;
+            tunnel) run_tunnel ;;
+            *) die "unknown component: ${1:-}" ;;
+        esac
+        ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 1 ;;
+esac
