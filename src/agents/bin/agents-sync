@@ -1,0 +1,132 @@
+#!/bin/sh
+# agents-sync [project root]: runs on every container start (postStartCommand,
+# which passes ${containerWorkspaceFolder}) as the remote user.
+#
+# 1. Install CLIs set to "auto" whose config exists in $HOME (typically a
+#    bind-mounted ~/.claude, ~/.codex, ...). $HOME is only read for this; the
+#    vendor installers themselves write to ~/.local etc.
+# 2. Project skills, only when the project has a .agents/ directory:
+#    - .agents/skills is the single source of truth. Codex, OpenCode, Mistral
+#      Vibe, Gemini CLI, Antigravity and Copilot CLI read it natively.
+#    - The skills bundled by this feature (agent-browser's official SKILL.md)
+#      are copied into .agents/skills/<name>, with a marker file so a later
+#      version can update them. A skill of the same name without the marker
+#      is yours and is left alone.
+#    - Claude Code reads only .claude/skills, so if the project has .claude/,
+#      .claude/skills is made to show .agents/skills: a link to ../.agents/skills
+#      when missing or empty, otherwise one link per skill so your own Claude
+#      skills stay.
+#
+# Nothing in the home directory and no instruction file (AGENTS.md, CLAUDE.md,
+# ...) is ever created or changed: .agents/ and .claude/ are yours to set up.
+#
+# env: AGENTS_SYNC_NO_INSTALL=1 skips step 1.
+set -e
+
+SHARE_DIR=/usr/local/share/agents
+SRC="$SHARE_DIR/skills"
+LINKS="$SHARE_DIR/links"
+MARKER=.managed-by-agents-feature
+
+# shellcheck source=/dev/null
+[ -f "$SHARE_DIR/agents.env" ] && . "$SHARE_DIR/agents.env"
+# shellcheck source=/dev/null
+. "$SHARE_DIR/bin/agents-detect"
+
+PROJECT_ROOT=""
+case "${1:-}" in
+    ""|*'${'*) ;;                       # not given, or the variable was not expanded
+    *) [ -d "$1" ] && PROJECT_ROOT="$1" ;;
+esac
+
+USER_BIN_DIRS="$HOME/.local/bin $HOME/.opencode/bin $HOME/.antigravity/bin $HOME/.amp/bin $HOME/bin"
+list_user_bins() {
+    for d in $USER_BIN_DIRS; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            [ -f "$f" ] && [ -x "$f" ] && printf '%s\n' "$f"
+        done
+    done | sort
+}
+
+# ---- 1. auto-install CLIs whose config is present ---------------------------
+if [ -z "${AGENTS_SYNC_NO_INSTALL:-}" ]; then
+    todo=""
+    for v in $AGENT_VARS; do
+        eval "val=\${AGENTS_$v:-false}"
+        [ "$val" = "auto" ] || continue
+        has_config "$v" || continue
+        b="$(bin_of "$v")"
+        command -v "$b" >/dev/null 2>&1 || [ -x "$HOME/.local/bin/$b" ] && continue
+        todo="$todo $(echo "$v" | tr 'A-Z' 'a-z')"
+    done
+    if [ -n "$todo" ]; then
+        echo "agents-sync: config found, installing:$todo"
+        before="$(mktemp)"; after="$(mktemp)"
+        list_user_bins > "$before"
+        # shellcheck disable=SC2086
+        "$SHARE_DIR/bin/agents-install" $todo || echo "agents-sync: some installs failed; they are retried on the next start"
+        list_user_bins > "$after"
+        if [ -w "$LINKS" ]; then
+            comm -13 "$before" "$after" | while IFS= read -r bin; do
+                ln -sfn "$bin" "$LINKS/$(basename "$bin")"
+            done
+        fi
+        rm -f "$before" "$after"
+    fi
+fi
+
+# ---- 2. project skills ----------------------------------------------------------
+[ -n "$PROJECT_ROOT" ] && [ -d "$PROJECT_ROOT/.agents" ] || exit 0
+CANON="$PROJECT_ROOT/.agents/skills"
+
+copy_skill() { # <srcdir> <destdir>
+    if [ -e "$2" ] && [ ! -f "$2/$MARKER" ]; then
+        return 0                        # your own skill of the same name
+    fi
+    if diff -rq -x "$MARKER" "$1" "$2" >/dev/null 2>&1; then
+        return 0                        # already up to date
+    fi
+    rm -rf "$2"
+    mkdir -p "$2"
+    cp -R "$1/." "$2/"
+    : > "$2/$MARKER"
+    echo "agents-sync: installed ${2#"$PROJECT_ROOT"/}"
+}
+
+if [ -d "$SRC" ]; then
+    mkdir -p "$CANON"
+    for skill in "$SRC"/*/; do
+        [ -d "$skill" ] || continue
+        copy_skill "${skill%/}" "$CANON/$(basename "$skill")"
+    done
+fi
+
+# Claude Code: .claude/skills shows .agents/skills (only if .claude/ exists)
+CS="$PROJECT_ROOT/.claude/skills"
+if [ "${AGENTS_SKILL_LINKS:-true}" = "true" ] && [ -d "$PROJECT_ROOT/.claude" ] && [ -d "$CANON" ] && [ ! -L "$CS" ]; then
+    if [ -d "$CS" ] && [ -z "$(ls -A "$CS" 2>/dev/null)" ]; then
+        rmdir "$CS"
+    fi
+    if [ ! -e "$CS" ]; then
+        ln -s ../.agents/skills "$CS"
+        echo "agents-sync: linked .claude/skills -> ../.agents/skills"
+    else
+        # .claude/skills holds your own skills: add one link per shared skill
+        for skill in "$CANON"/*/; do
+            [ -d "$skill" ] || continue
+            name="$(basename "$skill")"
+            [ -e "$CS/$name" ] || [ -L "$CS/$name" ] && continue
+            ln -s "../../.agents/skills/$name" "$CS/$name"
+            echo "agents-sync: linked .claude/skills/$name -> ../../.agents/skills/$name"
+        done
+        # drop our links whose skill is gone
+        for link in "$CS"/*; do
+            [ -L "$link" ] || continue
+            case "$(readlink "$link")" in
+                ../../.agents/skills/*) [ -e "$link" ] || { rm -f "$link"; echo "agents-sync: removed stale .claude/skills/$(basename "$link")"; } ;;
+            esac
+        done
+    fi
+fi
+exit 0

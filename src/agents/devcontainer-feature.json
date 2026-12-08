@@ -1,62 +1,146 @@
 {
     "id": "agents",
-    "version": "1.0.11",
+    "version": "1.1.0",
     "name": "AI agents",
-    "description": "This package integrates CLI functionalities such as Claude, Codex, Antigravity, OpenCode, and Mistral into a single package.",
+    "description": "AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, optionally Copilot, Amp, Gemini, Qwen) plus the tools agents rely on (ripgrep, fd, jq, gh, uv, sandbox, agent-browser). Works for any remote user.",
 
     "dependsOn": {
         "ghcr.io/devcontainers/features/python:1": {
             "version": "3.12"
-        }
+        },
+        "ghcr.io/devcontainers/features/node:1": {}
     },
 
     "containerEnv": {
-        "PATH": "/home/vscode/.local/bin:${PATH}"
+        "PATH": "/usr/local/share/agents/links:${PATH}"
     },
 
-    "customizations": {
-        "vscode": {
-            "extensions": [
-                "anthropic.claude-code",
-                "openai.chatgpt",
-                "google.google-antigravity",
-                "sst-dev.opencode",
-                "mistralai.mistral-vibe-code"
-            ]
-        }
-    },
+    "postStartCommand": "/usr/local/share/agents/bin/agents-sync '${containerWorkspaceFolder}'",
+    "postAttachCommand": "/usr/local/share/agents/bin/agents-extensions",
 
     "options": {
         "claude": {
-            "type": "boolean",
-            "default": true,
-            "description": "Install Claude Code"
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "Claude Code: true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
         },
         "codex": {
-            "type": "boolean",
-            "default": true,
-            "description": "Install Codex CLI"
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "Codex CLI: true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
         },
         "antigravity": {
-            "type": "boolean",
-            "default": true,
-            "description": "Install Antigravity CLI"
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "Antigravity CLI: true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
         },
         "opencode": {
-            "type": "boolean",
-            "default": true,
-            "description": "Install OpenCode CLI"
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "OpenCode CLI: true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
         },
         "mistral": {
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "Mistral Vibe CLI: true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
+        },
+        "copilot": {
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "GitHub Copilot CLI (copilot): true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
+        },
+        "amp": {
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "Amp CLI (amp): true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
+        },
+        "gemini": {
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "Gemini CLI (gemini; for Code Assist Standard/Enterprise or API keys — free tiers moved to Antigravity): true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
+        },
+        "qwen": {
+            "type": "string",
+            "enum": [
+                "auto",
+                "true",
+                "false"
+            ],
+            "default": "auto",
+            "description": "Qwen Code (qwen): true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
+        },
+        "tools": {
+            "type": "string",
+            "default": "ripgrep,fd,jq,gh,uv",
+            "proposals": [
+                "ripgrep,fd,jq,gh,uv",
+                "none"
+            ],
+            "description": "Comma-separated CLI tools for agents: ripgrep, fd, jq, gh, uv. none to skip."
+        },
+        "sandbox": {
             "type": "boolean",
             "default": true,
-            "description": "Install Mistral Vibe CLI"
+            "description": "Install bubblewrap and socat for the Claude Code / Codex Linux sandboxes"
         },
         "browser": {
             "type": "string",
             "default": "0.41.2",
-            "proposals": ["0.41.2", "none"],
+            "proposals": [
+                "0.41.2",
+                "none"
+            ],
             "description": "agent-browser version (X.Y.Z or vX.Y.Z). Installs matching browser skills for enabled agents. Set none to disable both."
+        },
+        "browserInstall": {
+            "type": "boolean",
+            "default": true,
+            "description": "Download agent-browser's Chrome and its system libraries at build time (ignored when browser is none)"
+        },
+        "skillLinks": {
+            "type": "boolean",
+            "default": true,
+            "description": "If the project has .agents/ and .claude/, make .claude/skills show .agents/skills (Claude Code is the only agent that does not read .agents/skills). Never touches the home directory."
         }
     }
 }

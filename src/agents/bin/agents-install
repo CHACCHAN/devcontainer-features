@@ -1,0 +1,47 @@
+#!/bin/sh
+# agents-install <cli>...: install agent CLIs for the current user.
+# Used at build time (via su as the remote user) and at container start for
+# CLIs set to "auto". Vendor installers write to the user's home; npm based
+# CLIs go to the global npm prefix (the node feature makes it group-writable).
+set -e
+
+for d in "$HOME/.local/bin" /usr/local/share/nvm/current/bin; do
+    case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
+done
+export PATH
+
+install_one() {
+    case "$1" in
+        claude)
+            curl -fsSL https://claude.ai/install.sh | bash ;;
+        codex)
+            curl -fsSL https://chatgpt.com/codex/install.sh \
+                | CODEX_HOME="$HOME/.local/share/codex-cli" CODEX_NON_INTERACTIVE=1 sh ;;
+        antigravity)
+            curl --compressed -fsSL https://antigravity.google/cli/install.sh | bash ;;
+        opencode)
+            curl -fsSL https://opencode.ai/install | bash ;;
+        mistral)
+            installer=$(curl -fsSL https://mistral.ai/vibe/install.sh)
+            bash -c "$installer"
+            command -v vibe >/dev/null ;;
+        copilot)
+            curl -fsSL https://gh.io/copilot-install | bash ;;
+        amp)
+            curl -fsSL https://ampcode.com/install.sh | bash ;;
+        gemini)
+            npm install -g --no-fund --no-audit @google/gemini-cli ;;
+        qwen)
+            npm install -g --no-fund --no-audit @qwen-code/qwen-code ;;
+        *)
+            echo "agents-install: unknown CLI: $1" >&2
+            return 1 ;;
+    esac
+}
+
+status=0
+for cli in "$@"; do
+    echo "agents-install: installing $cli"
+    install_one "$cli" || { echo "agents-install: $cli failed" >&2; status=1; }
+done
+exit $status

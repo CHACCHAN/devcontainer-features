@@ -1,16 +1,22 @@
 {
     "id": "my-assets",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "name": "MyAssets",
     "description": "My personal synchronization settings.",
 
     "dependsOn": {
-        "ghcr.io/chacchan/devcontainer-features/agents:latest": {},
+        "ghcr.io/chacchan/devcontainer-features/agents:latest": {
+            "claude": "true",
+            "codex": "true",
+            "antigravity": "true",
+            "opencode": "true",
+            "mistral": "true"
+        },
         "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
             "moby": false
         },
         "ghcr.io/devcontainers-extra/features/apt-packages:1": {
-            "packages": "vim,locales,bubblewrap,tmux,iputils-ping,dnsutils,tcpdump"
+            "packages": "vim,locales,tmux,iputils-ping,dnsutils,tcpdump"
         }
     },
 

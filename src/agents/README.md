@@ -1,0 +1,106 @@
+# AI agents (`agents`)
+
+AI エージェントの CLI と VS Code 拡張機能、エージェントがよく使う道具をまとめて入れます。どのユーザー（`vscode`、`node`、`root` など）で動くコンテナでも使えます。
+
+## 使い方
+
+```jsonc
+"features": {
+    "ghcr.io/chacchan/devcontainer-features/agents:1": {}
+}
+```
+
+設定しなければ、**使っている形跡がある CLI だけ**が有効になります。形跡とは次のどちらかです。
+
+- ホストから渡された設定フォルダがある（`~/.claude` をバインドマウントしていれば Claude Code、`~/.vibe` があれば Mistral Vibe）。CLI が無ければコンテナ起動時にインストールします
+- コマンドが既にコンテナにある（別の feature やイメージで入れた `codex` など）
+
+有効な CLI には VS Code 拡張機能も入れます。
+
+決め打ちしたいときは `true` または `false` を指定します。
+
+```jsonc
+"ghcr.io/chacchan/devcontainer-features/agents:1": {
+    "claude": "true",     // ビルド時に必ず入れる
+    "copilot": "false"    // 設定フォルダがあっても入れない
+}
+```
+
+## エージェント CLI
+
+各オプションは `auto`（既定値）、`true`、`false` のどれかです。
+
+| 値 | 動き |
+| --- | --- |
+| `auto` | 下の表の設定フォルダが空でない、またはコマンドが既にあれば有効。CLI が無ければコンテナ起動時にインストールする |
+| `true` | ビルド時にインストールする |
+| `false` | インストールしない |
+
+VS Code 拡張機能も同じ規則で入ります（VS Code の接続時に `postAttachCommand` で入れます）。
+
+| オプション | CLI | `auto` で見る場所 | VS Code 拡張機能 |
+| --- | --- | --- | --- |
+| `claude` | Claude Code（`claude`） | `~/.claude`、`~/.claude.json` | `anthropic.claude-code` |
+| `codex` | Codex CLI（`codex`） | `~/.codex` | `openai.chatgpt` |
+| `antigravity` | Antigravity CLI（`agy`） | `~/.gemini/config`、`~/.gemini/antigravity-cli` | `google.google-antigravity` |
+| `opencode` | OpenCode（`opencode`） | `~/.config/opencode`、`~/.local/share/opencode` | `sst-dev.opencode` |
+| `mistral` | Mistral Vibe（`vibe`） | `~/.vibe` | `mistralai.mistral-vibe-code` |
+| `copilot` | GitHub Copilot CLI（`copilot`） | `~/.copilot` | `github.copilot-chat` |
+| `amp` | Amp（`amp`） | `~/.config/amp`、`~/.local/share/amp` | `sourcegraph.amp` |
+| `gemini` | Gemini CLI（`gemini`） | `~/.gemini/settings.json`、`oauth_creds.json` | `google.gemini-cli-vscode-ide-companion` |
+| `qwen` | Qwen Code（`qwen`） | `~/.qwen` | `qwenlm.qwen-code-vscode-ide-companion` |
+
+- `auto` のインストールは初回起動時に行うので、その分だけ初回の起動が遅くなります。失敗した場合は次の起動時にやり直します。
+- Gemini CLI は、無料枠と Google AI Pro/Ultra が 2026 年 6 月に Antigravity CLI へ移りました。Gemini CLI を使うのは Code Assist Standard/Enterprise か API キーの場合です。
+- Amp の設定フォルダの場所は公式資料で確認できていません。
+
+## 道具
+
+| オプション | 既定値 | 内容 |
+| --- | --- | --- |
+| `tools` | `ripgrep,fd,jq,gh,uv` | 入れる道具をカンマ区切りで指定。`none` で入れない |
+| `sandbox` | `true` | Claude Code と Codex の Linux サンドボックスに必要な `bubblewrap` と `socat` |
+| `browser` | `0.41.2` | [agent-browser](https://github.com/vercel-labs/agent-browser) のバージョン。`none` で入れない |
+| `browserInstall` | `true` | agent-browser が使う Chrome とシステムライブラリをビルド時に入れる（約 400 MB） |
+
+| 道具 | 何をするものか |
+| --- | --- |
+| `ripgrep`（`rg`） | 高速な全文検索。エージェントがコードを探すときの定番 |
+| `fd` | 高速なファイル名検索（`find` の代わり） |
+| `jq` | JSON の整形・抽出。API の応答や設定ファイルを読むのに使う |
+| `gh` | GitHub CLI。PR・Issue・CI の確認や操作 |
+| `uv`（`uvx`） | Python のパッケージ管理。`uvx` で Python 製の MCP サーバーやツールをインストールせずに実行できる |
+
+## スキル
+
+プロジェクトに `.agents/` があるときだけ、コンテナ起動のたびに `agents-sync` が次のことを行います（`postStartCommand`）。`.agents/` が無いプロジェクトでは何もしません。ホームディレクトリ（`~/.agents`、`~/.claude` など）には一切触りません。
+
+- **`.agents/skills` が正本です。** Codex、OpenCode、Mistral Vibe、Gemini CLI、Antigravity、Copilot CLI はプロジェクトの `.agents/skills` を直接読みます。
+- **agent-browser の公式スキル**（使い方を書いた `SKILL.md`）を `.agents/skills/agent-browser` に置きます。`browser` のバージョンを変えると自動で更新されます。同じ名前の自分のスキルが既にあれば上書きしません。
+- **Claude Code** だけは `.claude/skills` しか読まないので、プロジェクトに `.claude/` があれば `.claude/skills` から `.agents/skills` が見えるようにします。`.claude/` 自体は作りません。
+
+  | `.claude/skills` の状態 | 動き |
+  | --- | --- |
+  | 無い、または空 | `.claude/skills -> ../.agents/skills` のリンクにする |
+  | 既にリンク | 何もしない |
+  | 自分のスキルが入っている | そのまま残し、`.agents/skills` のスキルを 1 つずつリンクする（例: `agent-browser -> ../../.agents/skills/agent-browser`） |
+
+- リンクは相対パスなので、ホストでもコンテナでも同じように使えます。
+- feature が置いた `agent-browser` には目印のファイル（`.managed-by-agents-feature`）があります。git に入れるかどうかはプロジェクトの判断です。
+
+| オプション | 既定値 | 内容 |
+| --- | --- | --- |
+| `skillLinks` | `true` | `.claude/skills` から `.agents/skills` が見えるようにする |
+
+## 指示ファイル
+
+指示ファイルは feature では作りません。プロジェクトに `AGENTS.md` を置けば、ほとんどのエージェントがそのまま読みます。
+
+- Claude Code は `CLAUDE.md` が無ければ `AGENTS.md` を読みます（v2.1.277 以降）。Codex、OpenCode、Antigravity、Copilot CLI、Qwen Code、Amp も `AGENTS.md` を読みます。
+- Gemini CLI だけは、既定では `GEMINI.md` しか読みません。`~/.gemini/settings.json` の `context.fileName` に `"AGENTS.md"` を加えると読むようになります。
+
+## 補足
+
+- ユーザー名は問いません。CLI はリモートユーザーのホームにインストールされ、`/usr/local/bin` か `/usr/local/share/agents/links` にリンクされるので、`PATH` の設定に頼らず見つかります。
+- Node.js（`ghcr.io/devcontainers/features/node`）と Python 3.12（`ghcr.io/devcontainers/features/python`）に依存します。
+- 手動で実行できるコマンド: `agents-sync [プロジェクトルート]`（自動インストールとスキルの同期）、`agents-extensions`（拡張機能のインストール）、`agents-install <cli>...`

@@ -1,0 +1,39 @@
+# shellcheck shell=sh
+# Sourced by agents-sync and agents-extensions: which agent CLIs are enabled.
+# Each AGENTS_<CLI> from agents.env is true, auto or false. auto means
+# "enabled if its config exists in $HOME (e.g. a bind-mounted ~/.claude) or its
+# command is already installed (by another feature, the image, ...)".
+
+AGENT_VARS="CLAUDE CODEX ANTIGRAVITY OPENCODE MISTRAL COPILOT AMP GEMINI QWEN"
+
+enabled() { # <CLI var suffix>: true, or auto with config present
+    eval "_agents_val=\${AGENTS_$1:-false}"
+    [ "$_agents_val" = "true" ] || { [ "$_agents_val" = "auto" ] && { has_config "$1" || has_command "$1"; }; }
+}
+
+nonempty() { [ -d "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; }
+
+has_config() {
+    case "$1" in
+        CLAUDE) nonempty "$HOME/.claude" || [ -s "$HOME/.claude.json" ] ;;
+        CODEX) nonempty "$HOME/.codex" ;;
+        ANTIGRAVITY) nonempty "$HOME/.gemini/config" || nonempty "$HOME/.gemini/antigravity-cli" || nonempty "$HOME/.gemini/antigravity" ;;
+        OPENCODE) nonempty "$HOME/.config/opencode" || nonempty "$HOME/.local/share/opencode" ;;
+        MISTRAL) nonempty "$HOME/.vibe" ;;
+        COPILOT) nonempty "$HOME/.copilot" ;;
+        AMP) nonempty "$HOME/.config/amp" || nonempty "$HOME/.local/share/amp" ;;
+        GEMINI) [ -f "$HOME/.gemini/settings.json" ] || [ -f "$HOME/.gemini/oauth_creds.json" ] || [ -f "$HOME/.gemini/google_accounts.json" ] ;;
+        QWEN) nonempty "$HOME/.qwen" ;;
+        *) return 1 ;;
+    esac
+}
+
+bin_of() {
+    case "$1" in
+        ANTIGRAVITY) echo agy ;;
+        MISTRAL) echo vibe ;;
+        *) echo "$1" | tr 'A-Z' 'a-z' ;;
+    esac
+}
+
+has_command() { command -v "$(bin_of "$1")" >/dev/null 2>&1; }

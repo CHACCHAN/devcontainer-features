@@ -1,0 +1,50 @@
+#!/bin/sh
+# agents-extensions: install the VS Code extension of every enabled agent CLI
+# (option true, or auto with its config present). Runs as postAttachCommand,
+# when the VS Code server exists in the container. Uses the server's own CLI,
+# so no editor window or IPC socket is needed. Does nothing outside VS Code.
+set -e
+
+SHARE_DIR=/usr/local/share/agents
+# shellcheck source=/dev/null
+[ -f "$SHARE_DIR/agents.env" ] && . "$SHARE_DIR/agents.env"
+# shellcheck source=/dev/null
+. "$SHARE_DIR/bin/agents-detect"
+
+ext_of() {
+    case "$1" in
+        CLAUDE) echo anthropic.claude-code ;;
+        CODEX) echo openai.chatgpt ;;
+        ANTIGRAVITY) echo google.google-antigravity ;;
+        OPENCODE) echo sst-dev.opencode ;;
+        MISTRAL) echo mistralai.mistral-vibe-code ;;
+        COPILOT) echo github.copilot-chat ;;
+        AMP) echo sourcegraph.amp ;;
+        GEMINI) echo google.gemini-cli-vscode-ide-companion ;;
+        QWEN) echo qwenlm.qwen-code-vscode-ide-companion ;;
+    esac
+}
+
+# newest VS Code server CLI (both the legacy and the current layout)
+server_cli() {
+    ls -t "$HOME"/.vscode-server/cli/servers/*/server/bin/code-server \
+          "$HOME"/.vscode-server/bin/*/bin/code-server \
+          "$HOME"/.vscode-server-insiders/cli/servers/*/server/bin/code-server-insiders \
+          "$HOME"/.vscode-server-insiders/bin/*/bin/code-server-insiders 2>/dev/null | head -n 1
+}
+
+CLI="$(server_cli)"
+if [ -z "$CLI" ]; then
+    echo "agents-extensions: no VS Code server found, skipping"
+    exit 0
+fi
+
+installed="$("$CLI" --list-extensions 2>/dev/null | tr 'A-Z' 'a-z')"
+for v in $AGENT_VARS; do
+    enabled "$v" || continue
+    ext="$(ext_of "$v")"
+    printf '%s\n' "$installed" | grep -qx "$ext" && continue
+    echo "agents-extensions: installing $ext"
+    "$CLI" --install-extension "$ext" >/dev/null 2>&1 || echo "agents-extensions: failed to install $ext"
+done
+exit 0
