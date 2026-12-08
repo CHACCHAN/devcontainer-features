@@ -1,13 +1,11 @@
 {
     "id": "agents",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "name": "AI agents",
     "description": "AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, optionally Copilot, Amp, Gemini, Qwen) plus the tools agents rely on (ripgrep, fd, jq, gh, uv, sandbox, agent-browser). Works for any remote user.",
 
     "dependsOn": {
-        "ghcr.io/devcontainers/features/python:1": {
-            "version": "3.12"
-        },
+        "ghcr.io/devcontainers/features/python:1": { "version": "3.12", "installTools": false },
         "ghcr.io/devcontainers/features/node:1": {}
     },
 
