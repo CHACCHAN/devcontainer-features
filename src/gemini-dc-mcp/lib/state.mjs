@@ -1,19 +1,21 @@
-// Manage <project>/.gemini-dc-mcp/: .gitignore, credentials.json, state.json.
+// Manage <project>/.gemini-dc-mcp/: .gitignore, credentials.json (OAuth client,
+// password, Cloudflare Tunnel token), state.json (public hostname).
 //
 // usage:
-//   node state.mjs init <dataDir>          create missing files, settle the subdomain
-//   node state.mjs get <dataDir> <key>     print one value (subdomain, publicUrl,
-//                                          clientId, clientSecret, password)
+//   node state.mjs init <dataDir>          create missing files, settle the hostname
+//   node state.mjs get <dataDir> <key>     print one value (hostname, publicUrl,
+//                                          clientId, clientSecret, password, tunnelToken)
+//   node state.mjs set-tunnel <dataDir> <hostname>   token on stdin
 //   node state.mjs reset-credentials <dataDir>
 //
-// env: GDM_SUBDOMAIN, GDM_TUNNEL_HOST
+// env: GDM_HOSTNAME (the publicHostname option; wins over the saved one)
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [cmd, dataDir, key] = process.argv.slice(2);
 if (!cmd || !dataDir) {
-  console.error('usage: state.mjs <init|get|reset-credentials> <dataDir> [key]');
+  console.error('usage: state.mjs <init|get|set-tunnel|reset-credentials> <dataDir> [key]');
   process.exit(2);
 }
 
@@ -46,9 +48,8 @@ function newCredentials() {
 
 function init() {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  for (const sub of ['logs', 'run', 'ssh']) mkdirSync(join(dataDir, sub), { recursive: true, mode: 0o700 });
+  for (const sub of ['logs', 'run']) mkdirSync(join(dataDir, sub), { recursive: true, mode: 0o700 });
   chmodSync(dataDir, 0o700);
-  chmodSync(join(dataDir, 'ssh'), 0o700);
 
   // Self-exclude: the directory never reaches git, whatever the project's .gitignore says.
   if (!existsSync(paths.gitignore) || readFileSync(paths.gitignore, 'utf8').trim() !== '*') {
@@ -64,21 +65,33 @@ function init() {
     chmodSync(paths.credentials, 0o600);
   }
 
-  // Subdomain: option > remembered > generated. Whatever wins is remembered.
+  // Public hostname of the Cloudflare Tunnel: option > saved by `setup`.
   const state = readJson(paths.state) || {};
-  const subdomain = process.env.GDM_SUBDOMAIN || state.subdomain || `gdc-${randomBytes(6).toString('hex')}`;
-  const tunnelHost = process.env.GDM_TUNNEL_HOST || state.tunnelHost || 'serveo.net';
+  const hostname = process.env.GDM_HOSTNAME || state.hostname || '';
   const next = {
-    ...state,
-    subdomain,
-    tunnelHost,
-    publicUrl: `https://${subdomain}.${tunnelHost}`,
+    hostname,
+    publicUrl: hostname ? `https://${hostname}` : '',
     createdAt: state.createdAt || new Date().toISOString(),
   };
-  if (JSON.stringify(next) !== JSON.stringify(state)) {
-    if (state.subdomain && state.subdomain !== subdomain) next.previousSubdomain = state.subdomain;
-    writeJson(paths.state, next);
+  if (JSON.stringify(next) !== JSON.stringify(state)) writeJson(paths.state, next);
+}
+
+function setTunnel() {
+  init();
+  const hostname = (key || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase();
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(hostname)) {
+    console.error(`invalid hostname: ${key}`);
+    process.exit(1);
   }
+  const token = readFileSync(0, 'utf8').trim();
+  if (!token) {
+    console.error('empty tunnel token');
+    process.exit(1);
+  }
+  const creds = readJson(paths.credentials) || {};
+  writeJson(paths.credentials, { ...creds, tunnelToken: token });
+  const state = readJson(paths.state) || {};
+  writeJson(paths.state, { ...state, hostname, publicUrl: `https://${hostname}` });
 }
 
 function get() {
@@ -94,13 +107,16 @@ function get() {
 
 function resetCredentials() {
   init();
-  writeJson(paths.credentials, newCredentials());
+  // keep the tunnel token: only the OAuth client and password are rotated
+  const { tunnelToken } = readJson(paths.credentials) || {};
+  writeJson(paths.credentials, { ...newCredentials(), ...(tunnelToken ? { tunnelToken } : {}) });
   rmSync(paths.tokens, { force: true });
 }
 
 switch (cmd) {
   case 'init': init(); break;
   case 'get': get(); break;
+  case 'set-tunnel': setTunnel(); break;
   case 'reset-credentials': resetCredentials(); break;
   default:
     console.error(`unknown command: ${cmd}`);

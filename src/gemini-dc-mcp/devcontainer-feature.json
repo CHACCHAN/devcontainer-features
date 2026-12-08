@@ -1,8 +1,8 @@
 {
     "id": "gemini-dc-mcp",
-    "version": "1.0.1",
+    "version": "2.0.0",
     "name": "Gemini Desktop Commander MCP",
-    "description": "Expose Desktop Commander to Gemini Custom MCP via SuperGateway (stdio -> Streamable HTTP), a Node.js OAuth 2.1 gate, and a fixed Serveo subdomain. Runtime data lives in <project>/.gemini-dc-mcp/.",
+    "description": "Expose Desktop Commander to Gemini Custom MCP via SuperGateway (stdio -> Streamable HTTP), a Node.js OAuth 2.1 gate, and a Cloudflare Tunnel on your own domain. Runtime data lives in <project>/.gemini-dc-mcp/.",
 
     "dependsOn": {
         "ghcr.io/devcontainers/features/node:1": {}
@@ -14,28 +14,17 @@
         "autoStart": {
             "type": "boolean",
             "default": true,
-            "description": "Start SuperGateway, the OAuth gate and the Serveo tunnel on every container start (postStartCommand)."
+            "description": "Start SuperGateway, the OAuth gate and the Cloudflare Tunnel on every container start (postStartCommand)."
         },
-        "subdomain": {
+        "publicHostname": {
             "type": "string",
             "default": "",
-            "description": "Fixed Serveo subdomain. Empty: generate one on first start and keep it in .gemini-dc-mcp/state.json."
-        },
-        "tunnelHost": {
-            "type": "string",
-            "default": "serveo.net",
-            "description": "Serveo SSH host. The public URL becomes https://<subdomain>.<tunnelHost>."
-        },
-        "tunnelPort": {
-            "type": "string",
-            "default": "22",
-            "proposals": ["22", "443"],
-            "description": "SSH port of the tunnel host (use 443 if outbound 22 is blocked)."
+            "description": "Public hostname of your Cloudflare Tunnel, e.g. mcp.example.com. Empty: the one saved by `gemini-dc-mcp setup` (stored in .gemini-dc-mcp/state.json). The tunnel token is never an option: setup stores it in .gemini-dc-mcp/cloudflare.json."
         },
         "authPort": {
             "type": "string",
             "default": "8790",
-            "description": "Local port of the OAuth gate (the tunnel points here)."
+            "description": "Local port of the OAuth gate (point the tunnel's public hostname to http://localhost:<authPort>)."
         },
         "gatewayPort": {
             "type": "string",
@@ -76,6 +65,11 @@
             "type": "string",
             "default": "latest",
             "description": "npm version of @wonderwhy-er/desktop-commander."
+        },
+        "cloudflaredVersion": {
+            "type": "string",
+            "default": "latest",
+            "description": "cloudflared release (latest or YYYY.M.N)."
         }
     }
 }

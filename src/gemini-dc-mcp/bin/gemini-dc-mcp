@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gemini-dc-mcp: Desktop Commander -> SuperGateway -> OAuth gate -> Serveo
+# gemini-dc-mcp: Desktop Commander -> SuperGateway -> OAuth gate -> Cloudflare Tunnel
 set -euo pipefail
 
 SHARE_DIR=/usr/local/share/gemini-dc-mcp
@@ -7,12 +7,12 @@ LIB_DIR="$SHARE_DIR/lib"
 # shellcheck source=/dev/null
 [ -f "$SHARE_DIR/feature.env" ] && . "$SHARE_DIR/feature.env"
 
-: "${GDM_AUTOSTART:=true}" "${GDM_SUBDOMAIN:=}" "${GDM_TUNNEL_HOST:=serveo.net}" "${GDM_TUNNEL_PORT:=22}"
+: "${GDM_AUTOSTART:=true}" "${GDM_HOSTNAME:=}"
 : "${GDM_AUTH_PORT:=8790}" "${GDM_GATEWAY_PORT:=8791}" "${GDM_SESSION_TIMEOUT:=1800000}"
 : "${GDM_ACCESS_TOKEN_TTL:=3600}" "${GDM_REFRESH_TOKEN_TTL:=2592000}" "${GDM_ALLOWED_REDIRECT_URIS:=}"
 : "${GDM_DATA_DIR:=.gemini-dc-mcp}"
 : "${GDM_NODE_BIN:=}" "${GDM_SUPERGATEWAY_ENTRY:=}" "${GDM_DC_ENTRY:=}"
-export GDM_SUBDOMAIN GDM_TUNNEL_HOST
+export GDM_HOSTNAME
 
 COMPONENTS=(gateway auth tunnel)
 
@@ -29,6 +29,15 @@ NODE="$(node_bin)"
 # (Ignore it if the CLI ever leaves the variable unexpanded.)
 if [ "${1:-}" = "autostart" ] && [ -n "${2:-}" ] && [ -d "${2}" ]; then
     case "$2" in *'${'*) ;; *) GEMINI_DC_MCP_PROJECT_ROOT="$2" ;; esac
+fi
+
+# The terminal prompt (shell hook) only works on the workspace that autostart
+# recorded for this container run; otherwise it stays silent.
+ROOT_RECORD="/tmp/gemini-dc-mcp-root-$(id -u)"
+if [ "${1:-}" = "prompt-setup" ]; then
+    [ -r "$ROOT_RECORD" ] || exit 0
+    GEMINI_DC_MCP_PROJECT_ROOT="$(cat "$ROOT_RECORD")"
+    [ -d "$GEMINI_DC_MCP_PROJECT_ROOT" ] || exit 0
 fi
 
 # Project root: workspace folder (autostart) / env > nearest ancestor holding
@@ -51,16 +60,14 @@ esac
 export GEMINI_DC_MCP_PROJECT_ROOT="$PROJECT_ROOT"
 LOG_DIR="$DATA_DIR/logs"
 RUN_DIR="$DATA_DIR/run"
-SSH_KEY="$DATA_DIR/ssh/id_ed25519"
 
 state_get() { "$NODE" "$LIB_DIR/state.mjs" get "$DATA_DIR" "$1"; }
+public_url() { state_get publicUrl 2>/dev/null || true; }
+tunnel_configured() { [ -n "$(public_url)" ] && [ -n "$(state_get tunnelToken 2>/dev/null || true)" ]; }
 
 ensure_data() {
     umask 077
     "$NODE" "$LIB_DIR/state.mjs" init "$DATA_DIR"
-    if [ ! -f "$SSH_KEY" ]; then
-        ssh-keygen -q -t ed25519 -N '' -C "gemini-dc-mcp@$(state_get subdomain)" -f "$SSH_KEY"
-    fi
 }
 
 pid_of() { cat "$RUN_DIR/$1.pid" 2>/dev/null || true; }
@@ -95,7 +102,8 @@ run_gateway() {
 run_auth() {
     export GDM_DATA_DIR="$DATA_DIR" GDM_AUTH_PORT GDM_GATEWAY_PORT GDM_ACCESS_TOKEN_TTL \
         GDM_REFRESH_TOKEN_TTL GDM_ALLOWED_REDIRECT_URIS
-    GDM_PUBLIC_URL="$(state_get publicUrl)"
+    GDM_PUBLIC_URL="$(public_url)"
+    [ -n "$GDM_PUBLIC_URL" ] || GDM_PUBLIC_URL="http://127.0.0.1:$GDM_AUTH_PORT"   # until `setup`
     export GDM_PUBLIC_URL
     while :; do
         "$NODE" "$LIB_DIR/auth-server.mjs" || true
@@ -105,28 +113,18 @@ run_auth() {
 }
 
 run_tunnel() {
-    local sub; sub="$(state_get subdomain)"
-    # Serveo authenticates a key registered in its console with publickey, and
-    # anonymous clients with a prompt-less keyboard-interactive exchange; allow
-    # both (stdin is /dev/null, so nothing can ever wait for input).
+    if ! tunnel_configured; then
+        echo "[$(date -Is)] Cloudflare Tunnel is not configured yet: run 'gemini-dc-mcp setup'"
+        return 0
+    fi
+    local cf token
+    cf="$(command -v cloudflared || echo /usr/local/bin/cloudflared)"
+    token="$(state_get tunnelToken)"
     while :; do
-        echo "[$(date -Is)] opening tunnel https://$sub.$GDM_TUNNEL_HOST -> 127.0.0.1:$GDM_AUTH_PORT"
-        ssh -T -n \
-            -p "$GDM_TUNNEL_PORT" \
-            -i "$SSH_KEY" \
-            -o IdentitiesOnly=yes \
-            -o BatchMode=no \
-            -o PreferredAuthentications=publickey,keyboard-interactive \
-            -o KbdInteractiveAuthentication=yes \
-            -o PasswordAuthentication=no \
-            -o StrictHostKeyChecking=accept-new \
-            -o UserKnownHostsFile="$DATA_DIR/ssh/known_hosts" \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=3 \
-            -o ExitOnForwardFailure=yes \
-            -R "$sub:80:127.0.0.1:$GDM_AUTH_PORT" \
-            "$GDM_TUNNEL_HOST" || true
-        echo "[$(date -Is)] tunnel closed; reconnecting in 10s"
+        echo "[$(date -Is)] starting Cloudflare Tunnel: $(public_url) -> 127.0.0.1:$GDM_AUTH_PORT"
+        # the token goes through the environment, not the command line (ps)
+        TUNNEL_TOKEN="$token" "$cf" tunnel --no-autoupdate run || true
+        echo "[$(date -Is)] cloudflared exited; restarting in 10s"
         sleep 10
     done
 }
@@ -165,7 +163,11 @@ cmd_start() {
     echo "gemini-dc-mcp: data in $DATA_DIR"
     for c in $(wanted "$@"); do start_component "$c"; done
     echo
-    echo "Connector URL: $(state_get publicUrl)/mcp  (credentials: gemini-dc-mcp info)"
+    if tunnel_configured; then
+        echo "Connector URL: $(public_url)/mcp  (credentials: gemini-dc-mcp info)"
+    else
+        echo "Cloudflare Tunnel is not configured yet. Run: gemini-dc-mcp setup"
+    fi
 }
 
 cmd_stop() {
@@ -195,12 +197,27 @@ cmd_status() {
     done
     echo "  gateway /healthz: $(http_status "http://127.0.0.1:$GDM_GATEWAY_PORT/healthz")"
     echo "  auth    /healthz: $(http_status "http://127.0.0.1:$GDM_AUTH_PORT/healthz")"
-    echo "  public URL: $(state_get publicUrl)"
+    echo "  public URL: $(public_url)${GDM_HOSTNAME:+ (publicHostname option)}"
+    tunnel_configured || echo "  tunnel: not configured (gemini-dc-mcp setup)"
 }
 
 cmd_info() {
     [ -f "$DATA_DIR/credentials.json" ] || ensure_data
-    local url; url="$(state_get publicUrl)"
+    local url; url="$(public_url)"
+    if ! tunnel_configured; then
+        cat <<EOF
+Cloudflare Tunnel が未設定です。
+
+1. Cloudflare ダッシュボード → Zero Trust → Networks → Tunnels でトンネルを作成
+   （コネクタは Cloudflared）
+2. 表示されたトークン（eyJ で始まる長い文字列）をコピー
+3. Public Hostname を追加: 例 mcp.example.com → Service: HTTP  localhost:$GDM_AUTH_PORT
+4. コンテナ内で: gemini-dc-mcp setup
+
+データ: $DATA_DIR
+EOF
+        return
+    fi
     cat <<EOF
 Gemini Custom MCP の設定値
   Server URL     : $url/mcp
@@ -211,12 +228,67 @@ Gemini Custom MCP の設定値
   Authorization URL: $url/authorize
   Token URL        : $url/token
 
-Serveo（固定サブドメイン: $(state_get subdomain)）
-  このサブドメインを予約するには、次の公開鍵を https://console.serveo.net/ssh/keys に登録してください:
-  $(cat "$SSH_KEY.pub" 2>/dev/null || echo "(未生成: gemini-dc-mcp start を実行)")
-
+Cloudflare Tunnel: $url -> 127.0.0.1:$GDM_AUTH_PORT
 データ: $DATA_DIR
 EOF
+}
+
+cmd_setup() {
+    ensure_data
+    local host="${1:-}" token="${GDM_TUNNEL_TOKEN:-}"
+    if [ -z "$host" ]; then
+        if [ -n "$GDM_HOSTNAME" ]; then
+            host="$GDM_HOSTNAME"
+        else
+            read -r -p "公開ホスト名 (例: mcp.example.com): " host
+        fi
+    fi
+    if [ -z "$token" ]; then
+        read -r -s -p "トンネルトークン (入力は表示されません): " token
+        echo
+    fi
+    save_tunnel "$host" "$token"
+}
+
+save_tunnel() { # <hostname> <token>
+    printf '%s' "$2" | "$NODE" "$LIB_DIR/state.mjs" set-tunnel "$DATA_DIR" "$1" || return 1
+    echo "saved to $DATA_DIR/credentials.json"
+    cmd_stop auth tunnel >/dev/null
+    cmd_start gateway auth tunnel
+}
+
+# Asked from the shell hook when a terminal opens: if the tunnel is not set up,
+# ask for the hostname and token right there. Empty input skips until the
+# container restarts. Only one terminal asks at a time.
+cmd_prompt_setup() {
+    [ -t 0 ] && [ -t 1 ] || return 0
+    [ -z "${VSCODE_RESOLVING_ENVIRONMENT:-}" ] || return 0
+    [ -f "$DATA_DIR/credentials.json" ] || return 0
+    tunnel_configured && return 0
+    local skip="/tmp/gemini-dc-mcp-skip-$(id -u)"
+    [ -e "$skip" ] && return 0
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"/tmp/gemini-dc-mcp-prompt-$(id -u).lock"
+        flock -n 9 || return 0
+        tunnel_configured && return 0
+    fi
+
+    local host="$GDM_HOSTNAME" token=""
+    echo
+    echo "gemini-dc-mcp: Cloudflare Tunnel が未設定です（何も入力せず Enter でスキップ）"
+    echo "  トンネルの作り方: gemini-dc-mcp info"
+    if [ -z "$host" ]; then
+        read -r -p "  公開ホスト名 (例: mcp.example.com): " host || host=""
+        [ -n "$host" ] || { : > "$skip"; echo "  スキップしました（あとで: gemini-dc-mcp setup）"; return 0; }
+    else
+        echo "  公開ホスト名: $host (publicHostname option)"
+    fi
+    read -r -s -p "  トンネルトークン (eyJ...、入力は表示されません): " token || token=""
+    echo
+    [ -n "$token" ] || { : > "$skip"; echo "  スキップしました（あとで: gemini-dc-mcp setup）"; return 0; }
+    save_tunnel "$host" "$token" || { echo "  保存できませんでした。gemini-dc-mcp setup でやり直してください"; return 0; }
+    echo
+    cmd_info
 }
 
 cmd_logs() {
@@ -241,6 +313,7 @@ usage: gemini-dc-mcp <command> [component...]
   stop [c...]          stop components
   restart [c...]       stop then start
   status               process and health status
+  setup [hostname]     save the Cloudflare Tunnel hostname and token, then (re)start
   info                 connector settings for Gemini (URL, client ID/secret, password)
   logs [c...]          follow logs
   reset-credentials    regenerate client secret and password, revoke tokens
@@ -257,9 +330,12 @@ case "$cmd" in
     restart) cmd_stop "$@"; cmd_start "$@" ;;
     status) cmd_status ;;
     info) cmd_info ;;
+    setup) cmd_setup "$@" ;;
+    prompt-setup) cmd_prompt_setup ;;
     logs) cmd_logs "$@" ;;
     reset-credentials) cmd_reset_credentials ;;
     autostart)
+        printf '%s\n' "$PROJECT_ROOT" > "$ROOT_RECORD" 2>/dev/null || true
         if [ "$GDM_AUTOSTART" = "true" ]; then
             # never fail the container start because of the tunnel stack
             cmd_start || echo "gemini-dc-mcp: autostart failed (see 'gemini-dc-mcp status')" >&2

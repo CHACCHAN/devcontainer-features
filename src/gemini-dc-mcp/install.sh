@@ -5,9 +5,8 @@ FEATURE_DIR="$(cd "$(dirname "$0")" && pwd)"
 SHARE_DIR=/usr/local/share/gemini-dc-mcp
 
 AUTOSTART="${AUTOSTART:-true}"
-SUBDOMAIN="${SUBDOMAIN:-}"
-TUNNELHOST="${TUNNELHOST:-serveo.net}"
-TUNNELPORT="${TUNNELPORT:-22}"
+HOSTNAME_OPT="${PUBLICHOSTNAME:-}"   # not HOSTNAME: that variable is always set in containers
+CLOUDFLAREDVERSION="${CLOUDFLAREDVERSION:-latest}"
 AUTHPORT="${AUTHPORT:-8790}"
 GATEWAYPORT="${GATEWAYPORT:-8791}"
 SESSIONTIMEOUT="${SESSIONTIMEOUT:-1800000}"
@@ -24,17 +23,18 @@ fail() {
 }
 
 # ---- validate options -------------------------------------------------------
-for pair in "authPort=$AUTHPORT" "gatewayPort=$GATEWAYPORT" "tunnelPort=$TUNNELPORT" \
+for pair in "authPort=$AUTHPORT" "gatewayPort=$GATEWAYPORT" \
             "sessionTimeout=$SESSIONTIMEOUT" "accessTokenTtl=$ACCESSTOKENTTL" \
             "refreshTokenTtl=$REFRESHTOKENTTL"; do
     printf '%s\n' "${pair#*=}" | grep -Eq '^[0-9]+$' || fail "${pair%%=*} must be a number: ${pair#*=}"
 done
 [ "$AUTHPORT" != "$GATEWAYPORT" ] || fail "authPort and gatewayPort must differ"
-if [ -n "$SUBDOMAIN" ]; then
-    printf '%s\n' "$SUBDOMAIN" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' \
-        || fail "subdomain must be lowercase letters, digits and hyphens: $SUBDOMAIN"
+if [ -n "$HOSTNAME_OPT" ]; then
+    printf '%s\n' "$HOSTNAME_OPT" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$' \
+        || fail "publicHostname must be a DNS name like mcp.example.com: $HOSTNAME_OPT"
 fi
-printf '%s\n' "$TUNNELHOST" | grep -Eq '^[A-Za-z0-9.-]+$' || fail "invalid tunnelHost: $TUNNELHOST"
+printf '%s\n' "$CLOUDFLAREDVERSION" | grep -Eq '^(latest|[0-9]{4}\.[0-9]+\.[0-9]+)$' \
+    || fail "cloudflaredVersion must be latest or YYYY.M.N: $CLOUDFLAREDVERSION"
 for v in "$SUPERGATEWAYVERSION" "$DESKTOPCOMMANDERVERSION"; do
     printf '%s\n' "$v" | grep -Eq '^[A-Za-z0-9._^~<>=-]+$' || fail "invalid npm version: $v"
 done
@@ -47,10 +47,9 @@ export PATH
 command -v node >/dev/null 2>&1 || fail "node is required (ghcr.io/devcontainers/features/node)"
 command -v npm >/dev/null 2>&1 || fail "npm is required"
 
-# ---- system packages: ssh client, setsid ------------------------------------
+# ---- system packages: curl, setsid ------------------------------------------
 PACKAGES=""
-command -v ssh >/dev/null 2>&1 || PACKAGES="$PACKAGES openssh-client"
-command -v ssh-keygen >/dev/null 2>&1 || PACKAGES="$PACKAGES openssh-client"
+command -v curl >/dev/null 2>&1 || PACKAGES="$PACKAGES curl ca-certificates"
 command -v setsid >/dev/null 2>&1 || PACKAGES="$PACKAGES util-linux"
 command -v bash >/dev/null 2>&1 || PACKAGES="$PACKAGES bash"
 if [ -n "$PACKAGES" ]; then
@@ -59,13 +58,31 @@ if [ -n "$PACKAGES" ]; then
         apt-get install -y --no-install-recommends $PACKAGES
         rm -rf /var/lib/apt/lists/*
     elif command -v apk >/dev/null 2>&1; then
-        apk add --no-cache $(echo "$PACKAGES" | sed 's/openssh-client/openssh-client openssh-keygen/')
+        apk add --no-cache $PACKAGES
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y $(echo "$PACKAGES" | sed 's/openssh-client/openssh-clients/')
+        dnf install -y $PACKAGES
     else
         fail "unsupported package manager (need:$PACKAGES)"
     fi
 fi
+
+# ---- cloudflared ------------------------------------------------------------
+case "$(uname -m)" in
+    x86_64) CF_ARCH=amd64 ;;
+    aarch64|arm64) CF_ARCH=arm64 ;;
+    armv7l) CF_ARCH=arm ;;
+    *) fail "unsupported architecture for cloudflared: $(uname -m)" ;;
+esac
+if [ "$CLOUDFLAREDVERSION" = "latest" ]; then
+    CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH"
+else
+    CF_URL="https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLAREDVERSION/cloudflared-linux-$CF_ARCH"
+fi
+CF_TMP="$(mktemp)"
+curl -fsSL --retry 3 "$CF_URL" -o "$CF_TMP"
+install -m 0755 "$CF_TMP" /usr/local/bin/cloudflared
+rm -f "$CF_TMP"
+cloudflared --version
 
 # ---- npm packages -----------------------------------------------------------
 npm install -g --no-fund --no-audit \
@@ -90,6 +107,24 @@ chmod 0755 "$SHARE_DIR/bin/gemini-dc-mcp"
 chmod 0644 "$SHARE_DIR/lib/"*.mjs
 ln -sf "$SHARE_DIR/bin/gemini-dc-mcp" /usr/local/bin/gemini-dc-mcp
 
+# Shell hook: when an interactive terminal opens and the Cloudflare Tunnel is
+# not set up yet, ask for the hostname and token right there (once; Enter skips).
+cat > "$SHARE_DIR/shell-hook.sh" <<'EOF'
+# gemini-dc-mcp: ask for the Cloudflare Tunnel settings in an interactive terminal
+case "$-" in *i*)
+    if [ -t 0 ] && [ -t 1 ] && [ -z "${VSCODE_RESOLVING_ENVIRONMENT:-}" ] \
+        && [ -x /usr/local/share/gemini-dc-mcp/bin/gemini-dc-mcp ]; then
+        /usr/local/share/gemini-dc-mcp/bin/gemini-dc-mcp prompt-setup || true
+    fi ;;
+esac
+EOF
+chmod 0644 "$SHARE_DIR/shell-hook.sh"
+HOOK_LINE='[ -r /usr/local/share/gemini-dc-mcp/shell-hook.sh ] && . /usr/local/share/gemini-dc-mcp/shell-hook.sh'
+for rc in /etc/bash.bashrc /etc/zsh/zshrc; do
+    [ -f "$rc" ] || continue
+    grep -qF 'gemini-dc-mcp/shell-hook.sh' "$rc" || printf '\n%s\n' "$HOOK_LINE" >> "$rc"
+done
+
 # Options only exist as env vars at build time; persist them for runtime.
 q() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -97,9 +132,7 @@ q() {
 {
     echo "# Generated by the gemini-dc-mcp feature at build time."
     echo "GDM_AUTOSTART=$(q "$AUTOSTART")"
-    echo "GDM_SUBDOMAIN=$(q "$SUBDOMAIN")"
-    echo "GDM_TUNNEL_HOST=$(q "$TUNNELHOST")"
-    echo "GDM_TUNNEL_PORT=$(q "$TUNNELPORT")"
+    echo "GDM_HOSTNAME=$(q "$HOSTNAME_OPT")"
     echo "GDM_AUTH_PORT=$(q "$AUTHPORT")"
     echo "GDM_GATEWAY_PORT=$(q "$GATEWAYPORT")"
     echo "GDM_SESSION_TIMEOUT=$(q "$SESSIONTIMEOUT")"

@@ -4,7 +4,7 @@
 | --- | --- |
 | [`agents`](src/agents/README.md) | Claude Code / Codex / Antigravity / OpenCode / Mistral Vibe の CLI と agent-browser |
 | [`my-assets`](src/my-assets/README.md) | 個人用の同期設定（マウント・ロケール・ツール） |
-| [`gemini-dc-mcp`](src/gemini-dc-mcp/README.md) | Desktop Commander を Gemini のカスタム MCP に公開（SuperGateway + OAuth ゲート + Serveo） |
+| [`gemini-dc-mcp`](src/gemini-dc-mcp/README.md) | Desktop Commander を Gemini のカスタム MCP に公開（SuperGateway + OAuth ゲート + Cloudflare Tunnel） |
 
 使い方とオプションは各 Feature の README を参照してください。
 
