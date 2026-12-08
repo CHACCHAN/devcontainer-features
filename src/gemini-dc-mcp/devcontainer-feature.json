@@ -1,6 +1,6 @@
 {
     "id": "gemini-dc-mcp",
-    "version": "2.1.0",
+    "version": "2.1.1",
     "name": "Gemini Desktop Commander MCP",
     "description": "Expose Desktop Commander to Gemini Custom MCP via SuperGateway (stdio -> Streamable HTTP), a Node.js OAuth 2.1 gate, and a Cloudflare Tunnel on your own domain. Runtime data lives in <project>/.gemini-dc-mcp/.",
 
