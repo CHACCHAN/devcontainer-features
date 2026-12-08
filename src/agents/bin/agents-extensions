@@ -1,8 +1,9 @@
 #!/bin/sh
-# agents-extensions: install the VS Code extension of every enabled agent CLI
-# (option true, or auto with its config present). Runs as postAttachCommand,
-# when the VS Code server exists in the container. Uses the server's own CLI,
-# so no editor window or IPC socket is needed. Does nothing outside VS Code.
+# agents-extensions: install the editor extension of every enabled agent CLI
+# into every VS Code based editor server in the container (VS Code, Cursor,
+# Windsurf, Antigravity, ...). Runs as postAttachCommand and from the
+# entrypoint once a server appears. Uses each server's own CLI, so no editor
+# window or IPC socket is needed. Does nothing without an editor server.
 set -e
 
 SHARE_DIR=/usr/local/share/agents
@@ -25,26 +26,20 @@ ext_of() {
     esac
 }
 
-# newest VS Code server CLI (both the legacy and the current layout)
-server_cli() {
-    ls -t "$HOME"/.vscode-server/cli/servers/*/server/bin/code-server \
-          "$HOME"/.vscode-server/bin/*/bin/code-server \
-          "$HOME"/.vscode-server-insiders/cli/servers/*/server/bin/code-server-insiders \
-          "$HOME"/.vscode-server-insiders/bin/*/bin/code-server-insiders 2>/dev/null | head -n 1
-}
-
-CLI="$(server_cli)"
-if [ -z "$CLI" ]; then
-    echo "agents-extensions: no VS Code server found, skipping"
+SERVERS="$(editor_server_clis)"
+if [ -z "$SERVERS" ]; then
+    echo "agents-extensions: no editor server found, skipping"
     exit 0
 fi
 
-installed="$("$CLI" --list-extensions 2>/dev/null | tr 'A-Z' 'a-z')"
-for v in $AGENT_VARS; do
-    enabled "$v" || continue
-    ext="$(ext_of "$v")"
-    printf '%s\n' "$installed" | grep -qx "$ext" && continue
-    echo "agents-extensions: installing $ext"
-    "$CLI" --install-extension "$ext" >/dev/null 2>&1 || echo "agents-extensions: failed to install $ext"
+printf '%s\n' "$SERVERS" | while IFS= read -r CLI; do
+    installed="$("$CLI" --list-extensions 2>/dev/null | tr 'A-Z' 'a-z')"
+    for v in $AGENT_VARS; do
+        enabled "$v" || continue
+        ext="$(ext_of "$v")"
+        printf '%s\n' "$installed" | grep -qx "$ext" && continue
+        echo "agents-extensions: installing $ext ($(basename "$CLI"))"
+        "$CLI" --install-extension "$ext" >/dev/null 2>&1 || echo "agents-extensions: failed to install $ext ($(basename "$CLI"))"
+    done
 done
 exit 0

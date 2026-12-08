@@ -15,7 +15,7 @@ AI エージェントの CLI と VS Code 拡張機能、エージェントがよ
 - ホストから渡された設定フォルダがある（`~/.claude` をバインドマウントしていれば Claude Code、`~/.vibe` があれば Mistral Vibe）。CLI が無ければコンテナ起動時にインストールします
 - コマンドが既にコンテナにある（別の feature やイメージで入れた `codex` など）
 
-有効な CLI には VS Code 拡張機能も入れます。
+有効な CLI にはエディタの拡張機能も入れます。
 
 決め打ちしたいときは `true` または `false` を指定します。
 
@@ -36,7 +36,7 @@ AI エージェントの CLI と VS Code 拡張機能、エージェントがよ
 | `true` | ビルド時にインストールする |
 | `false` | インストールしない |
 
-VS Code 拡張機能も同じ規則で入ります（VS Code の接続時に `postAttachCommand` で入れます）。
+エディタの拡張機能も同じ規則で入ります。VS Code のほか、Cursor、Windsurf、Antigravity など、コンテナ内に `~/.<エディタ名>-server` を置く VS Code 系のエディタすべてが対象です（エディタのサーバーが起動したあとに入れます）。
 
 | オプション | CLI | `auto` で見る場所 | VS Code 拡張機能 |
 | --- | --- | --- | --- |
@@ -50,7 +50,8 @@ VS Code 拡張機能も同じ規則で入ります（VS Code の接続時に `po
 | `gemini` | Gemini CLI（`gemini`） | `~/.gemini/settings.json`、`oauth_creds.json` | `google.gemini-cli-vscode-ide-companion` |
 | `qwen` | Qwen Code（`qwen`） | `~/.qwen` | `qwenlm.qwen-code-vscode-ide-companion` |
 
-- `auto` のインストールは初回起動時に行うので、その分だけ初回の起動が遅くなります。失敗した場合は次の起動時にやり直します。
+- `auto` のインストールはコンテナ起動時に行います。feature の `entrypoint` から裏で実行するので、プロジェクトの `postCreateCommand` などが失敗しても止まりません（ログは `/tmp/agents-boot.log`）。拡張機能も、エディタのサーバーが起動したあとに同じく裏で入れます。失敗した場合は次の起動時にやり直します。
+- Copilot は、VS Code が自動で作る `~/.copilot`（中身が `ide`、`logs` だけ）は使用の形跡とみなしません。
 - Gemini CLI は、無料枠と Google AI Pro/Ultra が 2026 年 6 月に Antigravity CLI へ移りました。Gemini CLI を使うのは Code Assist Standard/Enterprise か API キーの場合です。
 - Amp の設定フォルダの場所は公式資料で確認できていません。
 
@@ -101,6 +102,7 @@ VS Code 拡張機能も同じ規則で入ります（VS Code の接続時に `po
 
 ## 補足
 
+- `~/.local/share/opencode` のように下の階層だけをマウントしても `~/.local` が root の所有にならないよう、`~/.local`、`~/.config`、`~/.cache` はビルド時にユーザーの所有で作っておきます。既に root の所有になっている場合は、起動時に `sudo` で親フォルダだけを直します。
 - ユーザー名は問いません。CLI はリモートユーザーのホームにインストールされ、`/usr/local/bin` か `/usr/local/share/agents/links` にリンクされるので、`PATH` の設定に頼らず見つかります。
 - Node.js（`ghcr.io/devcontainers/features/node`）と Python 3.12（`ghcr.io/devcontainers/features/python`）に依存します。
-- 手動で実行できるコマンド: `agents-sync [プロジェクトルート]`（自動インストールとスキルの同期）、`agents-extensions`（拡張機能のインストール）、`agents-install <cli>...`
+- 手動で実行できるコマンド: `agents-sync [プロジェクトルート]`（自動インストールとスキルの同期）、`agents-extensions`（エディタ拡張機能のインストール）、`agents-install <cli>...`

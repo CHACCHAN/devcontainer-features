@@ -20,7 +20,8 @@ has_config() {
         ANTIGRAVITY) nonempty "$HOME/.gemini/config" || nonempty "$HOME/.gemini/antigravity-cli" || nonempty "$HOME/.gemini/antigravity" ;;
         OPENCODE) nonempty "$HOME/.config/opencode" || nonempty "$HOME/.local/share/opencode" ;;
         MISTRAL) nonempty "$HOME/.vibe" ;;
-        COPILOT) nonempty "$HOME/.copilot" ;;
+        # VS Code itself creates ~/.copilot with only ide/ and logs/ in it
+        COPILOT) [ -n "$(ls -A "$HOME/.copilot" 2>/dev/null | grep -v -x -e ide -e logs)" ] ;;
         AMP) nonempty "$HOME/.config/amp" || nonempty "$HOME/.local/share/amp" ;;
         GEMINI) [ -f "$HOME/.gemini/settings.json" ] || [ -f "$HOME/.gemini/oauth_creds.json" ] || [ -f "$HOME/.gemini/google_accounts.json" ] ;;
         QWEN) nonempty "$HOME/.qwen" ;;
@@ -37,3 +38,15 @@ bin_of() {
 }
 
 has_command() { command -v "$(bin_of "$1")" >/dev/null 2>&1; }
+
+# Server CLIs of the editors attached to this container, newest per editor:
+# VS Code (~/.vscode-server), Insiders, Cursor, Windsurf, Antigravity and other
+# VS Code based editors that keep a ~/.<editor>-server directory. Each has its
+# own extension directory, so extensions are installed into every one of them.
+editor_server_clis() {
+    for dir in "$HOME"/.*-server "$HOME"/.*-server-insiders; do
+        [ -d "$dir" ] || continue
+        ls -t "$dir"/cli/servers/*/server/bin/*-server* "$dir"/bin/*/bin/*-server* 2>/dev/null \
+            | while IFS= read -r f; do [ -f "$f" ] && [ -x "$f" ] && { echo "$f"; break; }; done
+    done
+}

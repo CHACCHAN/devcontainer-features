@@ -49,6 +49,21 @@ list_user_bins() {
     done | sort
 }
 
+# Bind mounts of subdirectories (~/.local/share/opencode, ~/.config/opencode)
+# make Docker create missing parents as root. Give those parents back to the
+# user (non-recursively, never the mounted directories) when sudo allows it.
+fix_parent_dirs() {
+    for d in "$HOME/.local" "$HOME/.local/share" "$HOME/.local/state" "$HOME/.config" "$HOME/.cache"; do
+        [ -d "$d" ] && [ ! -w "$d" ] || continue
+        if sudo -n chown "$(id -u):$(id -g)" "$d" 2>/dev/null; then
+            echo "agents-sync: fixed ownership of $d"
+        else
+            echo "agents-sync: $d is not writable (owned by $(stat -c %U "$d")); CLI installs may fail" >&2
+        fi
+    done
+    mkdir -p "$HOME/.local/bin" 2>/dev/null || true
+}
+
 # ---- 1. auto-install CLIs whose config is present ---------------------------
 if [ -z "${AGENTS_SYNC_NO_INSTALL:-}" ]; then
     todo=""
@@ -60,7 +75,20 @@ if [ -z "${AGENTS_SYNC_NO_INSTALL:-}" ]; then
         command -v "$b" >/dev/null 2>&1 || [ -x "$HOME/.local/bin/$b" ] && continue
         todo="$todo $(echo "$v" | tr 'A-Z' 'a-z')"
     done
+    if [ -n "$todo" ] && command -v flock >/dev/null 2>&1; then
+        # the entrypoint and postStartCommand may both get here: one at a time,
+        # and re-check after waiting since the other may have installed already
+        exec 9>"/tmp/agents-sync-$(id -u).lock"
+        flock 9
+        todo2=""
+        for cli in $todo; do
+            b="$(bin_of "$(echo "$cli" | tr 'a-z' 'A-Z')")"
+            command -v "$b" >/dev/null 2>&1 || [ -x "$HOME/.local/bin/$b" ] || todo2="$todo2 $cli"
+        done
+        todo="$todo2"
+    fi
     if [ -n "$todo" ]; then
+        fix_parent_dirs
         echo "agents-sync: config found, installing:$todo"
         before="$(mktemp)"; after="$(mktemp)"
         list_user_bins > "$before"

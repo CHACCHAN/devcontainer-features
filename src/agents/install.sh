@@ -27,6 +27,14 @@ as_user() {
     su - "$REMOTE_USER" -c "$1"
 }
 
+# Create the user's base directories now, owned by the user. Otherwise a later
+# bind mount of a subdirectory (e.g. ~/.local/share/opencode) makes Docker create
+# the missing parents as root, and the CLI installers can no longer write there.
+REMOTE_GROUP="$(id -gn "$REMOTE_USER")"
+for d in .local .local/bin .local/share .local/state .config .cache; do
+    [ -e "$REMOTE_HOME/$d" ] || install -d -o "$REMOTE_USER" -g "$REMOTE_GROUP" "$REMOTE_HOME/$d"
+done
+
 has_tool() {
     case " $TOOLS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
@@ -114,7 +122,7 @@ fi
 
 # ---- runtime helpers ----------------------------------------------------------
 mkdir -p "$SHARE_DIR/bin" "$SHARE_DIR/skills" "$SHARE_DIR/links"
-for f in agents-install agents-sync agents-extensions; do
+for f in agents-install agents-sync agents-extensions agents-entrypoint; do
     install -m 0755 "$FEATURE_DIR/bin/$f" "$SHARE_DIR/bin/$f"
     ln -sf "$SHARE_DIR/bin/$f" "/usr/local/bin/$f"
 done
@@ -146,6 +154,7 @@ BUILD_NPM_CLIS=""
         fi
     done
     echo "AGENTS_SKILL_LINKS=${SKILLLINKS:-true}"
+    echo "AGENTS_REMOTE_USER=$REMOTE_USER"
 } > "$SHARE_DIR/agents.env"
 
 # Per-user directories the vendor installers write their binaries to.
