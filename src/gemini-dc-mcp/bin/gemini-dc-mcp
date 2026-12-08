@@ -106,13 +106,19 @@ run_auth() {
 
 run_tunnel() {
     local sub; sub="$(state_get subdomain)"
+    # Serveo authenticates a key registered in its console with publickey, and
+    # anonymous clients with a prompt-less keyboard-interactive exchange; allow
+    # both (stdin is /dev/null, so nothing can ever wait for input).
     while :; do
         echo "[$(date -Is)] opening tunnel https://$sub.$GDM_TUNNEL_HOST -> 127.0.0.1:$GDM_AUTH_PORT"
         ssh -T -n \
             -p "$GDM_TUNNEL_PORT" \
             -i "$SSH_KEY" \
             -o IdentitiesOnly=yes \
-            -o BatchMode=yes \
+            -o BatchMode=no \
+            -o PreferredAuthentications=publickey,keyboard-interactive \
+            -o KbdInteractiveAuthentication=yes \
+            -o PasswordAuthentication=no \
             -o StrictHostKeyChecking=accept-new \
             -o UserKnownHostsFile="$DATA_DIR/ssh/known_hosts" \
             -o ServerAliveInterval=30 \
