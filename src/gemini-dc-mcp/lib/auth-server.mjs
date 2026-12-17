@@ -5,25 +5,49 @@
 // - The user approves on a password page; credentials live in credentials.json.
 // - Protected resource: /mcp is proxied to SuperGateway only with a valid bearer token.
 // - Tokens are stored hashed in tokens.json so a restart does not log Gemini out.
+// - A token is renewed while its session is in use, so the MCP session (owned by
+//   SuperGateway, idle timeout --sessionTimeout) and the token clock are separate:
+//   a conversation never dies because an access token ran out mid-flight.
+// - SSE streams are kept alive with comment lines, so Cloudflare (100s idle) and
+//   the client see traffic while a tool runs.
 //
 // Zero dependencies. env:
 //   GDM_DATA_DIR, GDM_AUTH_PORT, GDM_GATEWAY_PORT, GDM_HOSTNAME,
-//   GDM_ACCESS_TOKEN_TTL, GDM_REFRESH_TOKEN_TTL, GDM_ALLOWED_REDIRECT_URIS
+//   GDM_ACCESS_TOKEN_TTL, GDM_REFRESH_TOKEN_TTL, GDM_ALLOWED_REDIRECT_URIS,
+//   GDM_SSE_KEEPALIVE_MS
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { resolveHostname } from './public-url.mjs';
 
+const positive = (value, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
 const DATA_DIR = process.env.GDM_DATA_DIR;
 const AUTH_PORT = Number(process.env.GDM_AUTH_PORT || 8790);
 const GATEWAY_PORT = Number(process.env.GDM_GATEWAY_PORT || 8791);
-const ACCESS_TTL = Number(process.env.GDM_ACCESS_TOKEN_TTL || 3600);
-const REFRESH_TTL = Number(process.env.GDM_REFRESH_TOKEN_TTL || 2592000);
+const ACCESS_TTL = Math.round(positive(process.env.GDM_ACCESS_TOKEN_TTL, 3600));
+const REFRESH_TTL = Math.round(positive(process.env.GDM_REFRESH_TOKEN_TTL, 2592000));
 const ALLOWED_REDIRECTS = (process.env.GDM_ALLOWED_REDIRECT_URIS || '')
   .split(',').map((s) => s.trim()).filter(Boolean);
+// A token that is used past half its life is extended again, and one that ran
+// out less than ACCESS_GRACE seconds ago is still taken (a request in flight may
+// land late). Both keep a live session from being logged out by the clock.
+const ACCESS_GRACE = Math.min(300, ACCESS_TTL);
+// Cloudflare drops a stream that stays silent for 100s; a client may give up
+// sooner. One comment line per interval, only while the stream is idle.
+const SSE_KEEPALIVE_MS = Math.min(60_000, Math.max(1_000,
+  Math.round(positive(process.env.GDM_SSE_KEEPALIVE_MS, 10_000))));
 const CODE_TTL = 300;
 const MCP_PATH = '/mcp';
+// What Gemini shows for this connector: the RFC 9728 resource_name and the title
+// of the approval page. The launcher passes the project directory name in;
+// `Desktop Commander` is only the fallback when the gate runs on its own.
+const DISPLAY_NAME = String(process.env.GDM_DISPLAY_NAME || '')
+  .replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80) || 'Desktop Commander';
 
 if (!DATA_DIR) {
   console.error('GDM_DATA_DIR is required');
@@ -87,12 +111,25 @@ if (existsSync(TOKENS_FILE)) {
 
 function saveStore() {
   const t = now();
+  // Keep a token that is inside its grace window: it is still accepted.
   for (const kind of ['access', 'refresh']) {
-    for (const [k, v] of Object.entries(store[kind])) if (v.exp <= t) delete store[kind][k];
+    for (const [k, v] of Object.entries(store[kind])) if (v.exp <= t - ACCESS_GRACE) delete store[kind][k];
   }
-  const tmp = `${TOKENS_FILE}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store) + '\n', { mode: 0o600 });
-  renameSync(tmp, TOKENS_FILE);
+  try {
+    const tmp = `${TOKENS_FILE}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(store) + '\n', { mode: 0o600 });
+    renameSync(tmp, TOKENS_FILE);
+  } catch (e) {
+    log('tokens.json write failed (issued tokens stay valid until a restart):', e.message);
+  }
+}
+
+let saveTimer = null;
+// A renewal happens on the request path, so write it out a few seconds later, once.
+function saveStoreSoon() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => { saveTimer = null; saveStore(); }, 5000);
+  saveTimer.unref();
 }
 
 const codes = new Map(); // code -> { clientId, redirectUri, challenge, method, scope, exp }
@@ -113,9 +150,27 @@ function issueTokens(clientId, scope) {
   };
 }
 
-function validAccessToken(token) {
-  const entry = store.access[hashHex(token)];
-  return !!entry && entry.exp > now() && entry.clientId === creds.clientId;
+function tokenEntry(token) {
+  return store.access[hashHex(String(token || ''))] || null;
+}
+
+// null when the entry may be used, else the reason. Only for the log: never a
+// token value, never a hash of one.
+function tokenProblem(entry) {
+  const t = now();
+  if (!entry) return 'unknown token';
+  if (entry.clientId !== creds.clientId) return 'token for another client';
+  if (entry.exp <= t - ACCESS_GRACE) return `expired ${t - entry.exp}s ago`;
+  return null;
+}
+
+// Sliding renewal: a token nobody uses expires after ACCESS_TTL, one that is in
+// use never does. This is what keeps a long conversation on one session.
+function renewAccess(entry) {
+  const t = now();
+  if (entry.exp - t > ACCESS_TTL / 2) return;
+  entry.exp = t + ACCESS_TTL;
+  saveStoreSoon();
 }
 
 // ---- brute-force guard for the password page --------------------------------
@@ -212,7 +267,7 @@ const protectedResourceMetadata = (PUBLIC_URL) => ({
   authorization_servers: [PUBLIC_URL],
   bearer_methods_supported: ['header'],
   scopes_supported: ['mcp'],
-  resource_name: 'Desktop Commander',
+  resource_name: DISPLAY_NAME,
 });
 
 // ---- /authorize -------------------------------------------------------------
@@ -242,7 +297,7 @@ function renderAuthorizePage(res, p, message = '', status = 200) {
   });
   res.end(`<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Desktop Commander へのアクセス許可</title>
+<title>${esc(DISPLAY_NAME)} へのアクセス許可</title>
 <style>
 body{font-family:system-ui,sans-serif;background:#f6f5f2;color:#222;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
 form{background:#fff;border:1px solid #ddd;padding:28px;width:min(360px,90vw)}
@@ -253,7 +308,7 @@ button{width:100%;padding:10px;font-size:15px;background:#222;color:#fff;border:
 .err{color:#b00020}
 </style></head><body>
 <form method="post" action="/authorize">
-<h1>Desktop Commander へのアクセス許可</h1>
+<h1>${esc(DISPLAY_NAME)} へのアクセス許可</h1>
 <p><code>${esc(redirectHost)}</code> がこのコンテナのファイルとコマンドを操作できるようになります。</p>
 ${message ? `<p class="err">${esc(message)}</p>` : ''}
 <label for="pw">パスワード（<code>.gemini-dc-mcp/credentials.json</code> の <code>password</code>）</label>
@@ -345,6 +400,7 @@ async function handleToken(req, res) {
     const key = hashHex(p.get('refresh_token') || '');
     const entry = store.refresh[key];
     if (!entry || entry.exp <= now() || entry.clientId !== creds.clientId) {
+      log('token: refresh_token rejected (unknown, expired or another client)');
       return send(res, 400, { error: 'invalid_grant', error_description: 'refresh token expired or unknown' });
     }
     delete store.refresh[key]; // rotation
@@ -358,20 +414,88 @@ async function handleToken(req, res) {
 // ---- /mcp proxy ------------------------------------------------------------
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'authorization']);
 
+// Cloudflare cuts a response that stays silent for 100s, and a client may give
+// up sooner (long tool calls are the ones that stream nothing). An SSE comment
+// line is ignored by every parser, so it costs a few bytes and keeps the
+// connection alive. Only written when the stream has been idle for half the
+// interval, so a chatty stream never carries one.
+function keepAlive(res) {
+  let lastWrite = Date.now();
+  const tick = Math.max(500, Math.floor(SSE_KEEPALIVE_MS / 2));
+  const timer = setInterval(() => {
+    if (res.writableEnded || res.destroyed || Date.now() - lastWrite < tick) return;
+    try { res.write(': keepalive\n\n'); } catch { return; } // the client is gone
+    lastWrite = Date.now();
+  }, tick);
+  timer.unref();
+  return { timer, sawData: () => { lastWrite = Date.now(); } };
+}
+
+function proxyResponse(up, res, req) {
+  const headers = {};
+  for (const [k, v] of Object.entries(up.headers)) if (!HOP_BY_HOP.has(k)) headers[k] = v;
+  const status = up.statusCode || 502;
+  const type = String(headers['content-type'] || '');
+  const sse = type.toLowerCase().startsWith('text/event-stream');
+  const encoded = !!headers['content-encoding'] && headers['content-encoding'] !== 'identity';
+
+  // no-transform: no proxy may recompress or otherwise rewrite a stream.
+  headers['cache-control'] = sse ? 'no-cache, no-transform' : 'no-store, no-transform';
+  if (sse) headers['x-accel-buffering'] = 'no';
+
+  // A body written into by us cannot carry the upstream length or encoding.
+  let ka = null;
+  if (sse && !encoded) {
+    delete headers['content-length'];
+    ka = keepAlive(res);
+  }
+  const stop = () => { if (ka) clearInterval(ka.timer); };
+  up.on('end', stop);
+  res.on('close', stop);
+
+  res.writeHead(status, headers);
+  res.flushHeaders();
+  if (ka) up.on('data', ka.sawData);   // after pipe: flow must not start early
+  up.pipe(res);
+  up.on('error', (e) => {
+    stop();
+    log('mcp: SuperGateway stream failed:', e.message);
+    res.destroy();
+  });
+
+  if (status === 404) log(`mcp: ${req.method} 404 from SuperGateway: the MCP session is gone (client must initialize again)`);
+  if (status === 401 || status === 403) log(`mcp: ${req.method} ${status} from SuperGateway: is an inbound auth option set?`);
+}
+
 function handleMcp(req, res, url) {
   const PUBLIC_URL = url.origin;
+  const started = Date.now();
+  const session = req.headers['mcp-session-id'] ? 'session' : 'no session';
   const auth = String(req.headers.authorization || '');
   const token = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
-  if (!token || !validAccessToken(token)) {
-    const errorPart = token ? ', error="invalid_token"' : '';
+  const entry = tokenEntry(token);
+  const problem = tokenProblem(entry);
+  if (problem) {
+    log(`mcp: 401 ${req.method} ${url.pathname} (${problem}, ${session})`);
+    const params = [
+      `realm="mcp"`,
+      `resource_metadata="${PUBLIC_URL}/.well-known/oauth-protected-resource${MCP_PATH}"`,
+      `scope="mcp"`,
+    ];
+    if (token) params.unshift('error="invalid_token"');
     return send(res, 401, { error: token ? 'invalid_token' : 'unauthorized' }, {
-      'WWW-Authenticate': `Bearer realm="mcp"${errorPart}, resource_metadata="${PUBLIC_URL}/.well-known/oauth-protected-resource${MCP_PATH}"`,
+      'WWW-Authenticate': `Bearer ${params.join(', ')}`,
+      'Cache-Control': 'no-store, no-transform',
     });
   }
+  renewAccess(entry);
+  res.on('close', () => log(`mcp: ${req.method} ${res.statusCode} ${Date.now() - started}ms (${session})`));
 
   const headers = {};
   for (const [k, v] of Object.entries(req.headers)) if (!HOP_BY_HOP.has(k)) headers[k] = v;
   headers.host = `127.0.0.1:${GATEWAY_PORT}`;
+  // An SSE body has to reach the client as it is written: no compression.
+  headers['accept-encoding'] = 'identity';
 
   const upstream = http.request({
     host: '127.0.0.1',
@@ -379,13 +503,7 @@ function handleMcp(req, res, url) {
     method: req.method,
     path: url.pathname + url.search,
     headers,
-  }, (up) => {
-    const out = {};
-    for (const [k, v] of Object.entries(up.headers)) if (!HOP_BY_HOP.has(k)) out[k] = v;
-    res.writeHead(up.statusCode || 502, out);
-    res.flushHeaders();
-    up.pipe(res);
-  });
+  }, (up) => proxyResponse(up, res, req));
   upstream.setTimeout(0);
   upstream.on('error', (e) => {
     log('proxy error:', e.message);
@@ -397,7 +515,7 @@ function handleMcp(req, res, url) {
 }
 
 // ---- router -------------------------------------------------------------
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   res.setTimeout(0);
   let url;
   try { url = new URL(req.url, publicUrlFor(req)); } catch { return send(res, 400, 'bad request'); }
@@ -405,41 +523,64 @@ const server = http.createServer(async (req, res) => {
   try {
     if (path === MCP_PATH || path.startsWith(`${MCP_PATH}/`)) return handleMcp(req, res, url);
     if (path === '/.well-known/oauth-protected-resource' || path === `/.well-known/oauth-protected-resource${MCP_PATH}`) {
-      return send(res, 200, protectedResourceMetadata(url.origin), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' });
+      return send(res, 200, protectedResourceMetadata(url.origin), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300, no-transform' });
     }
     if (path === '/.well-known/oauth-authorization-server' || path === `/.well-known/oauth-authorization-server${MCP_PATH}`
         || path === '/.well-known/openid-configuration') {
-      return send(res, 200, authServerMetadata(url.origin), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' });
+      return send(res, 200, authServerMetadata(url.origin), { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300, no-transform' });
     }
     if (path === '/authorize' && (req.method === 'GET' || req.method === 'POST')) return await handleAuthorize(req, res, url);
     if (path === '/token') return await handleToken(req, res);
     if (path === '/healthz') return send(res, 200, 'ok');
-    if (path === '/') return send(res, 200, 'gemini-dc-mcp: MCP endpoint is /mcp');
+    if (path === '/') return send(res, 200, `${DISPLAY_NAME}: MCP endpoint is ${MCP_PATH}`);
     return send(res, 404, { error: 'not_found' });
   } catch (e) {
     log('error:', e.stack || e.message);
     if (!res.headersSent) send(res, 500, { error: 'server_error' });
     else res.destroy();
   }
-});
+}
 
-server.requestTimeout = 0;
-server.keepAliveTimeout = 65_000;
+const servers = [];
+// 127.0.0.1 is the address the Cloudflare route should name. ::1 is answered too
+// because cloudflared resolves `localhost` to ::1 first on some systems: an IPv6
+// that does not answer costs a failed connect before the IPv4 one is tried.
+function listenOn(host, announce) {
+  const srv = http.createServer(handleRequest);
+  srv.requestTimeout = 0;       // a tool call may stream for minutes
+  srv.keepAliveTimeout = 65_000;
+  srv.headersTimeout = 66_000;
+  srv.on('error', (e) => {
+    if (!announce) return;      // the IPv6 loopback is optional
+    log(`cannot listen on ${host}:${AUTH_PORT}: ${e.message}`);
+    process.exit(1);
+  });
+  if (announce) {
+    srv.listen(AUTH_PORT, host, () => {
+      log(`auth gate listening on ${host}:${AUTH_PORT} -> SuperGateway 127.0.0.1:${GATEWAY_PORT}`);
+      log(`tokens: access ${ACCESS_TTL}s (renewed while used, ${ACCESS_GRACE}s grace), refresh ${REFRESH_TTL}s; SSE keepalive ${SSE_KEEPALIVE_MS}ms`);
+      const h = configuredHostname();
+      log(h ? `issuer https://${h}, MCP endpoint https://${h}${MCP_PATH}` : 'public URL not known yet: waiting for a Cloudflare route to this port');
+    });
+  } else {
+    srv.listen(AUTH_PORT, host);
+  }
+  servers.push(srv);
+}
+
+listenOn('127.0.0.1', true);
+listenOn('::1', false);
 
 setInterval(() => {
   const t = now();
   for (const [k, v] of codes) if (v.exp <= t) codes.delete(k);
 }, 60_000).unref();
 
-server.listen(AUTH_PORT, '127.0.0.1', () => {
-  log(`auth gate listening on 127.0.0.1:${AUTH_PORT} -> SuperGateway 127.0.0.1:${GATEWAY_PORT}`);
-  const h = configuredHostname();
-  log(h ? `issuer https://${h}, MCP endpoint https://${h}${MCP_PATH}` : 'public URL not known yet: waiting for a Cloudflare route to this port');
-});
-
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
-    server.close(() => process.exit(0));
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    saveStore();  // a renewal from the last seconds survives the restart
+    for (const s of servers) s.close();
     setTimeout(() => process.exit(0), 2000).unref(); // open SSE streams would block close()
   });
 }

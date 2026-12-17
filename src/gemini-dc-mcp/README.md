@@ -32,7 +32,7 @@ Cloudflare で管理しているドメインが必要です。
 | --- | --- |
 | Hostname | 例: `mcp.example.com` |
 | Path | 空欄 |
-| Service | Type `HTTP`、URL `localhost:8790` |
+| Service | Type `HTTP`、URL `127.0.0.1:8790` |
 
 ### 2. コンテナでトークンを入力する（初回だけ）
 
@@ -59,6 +59,8 @@ gemini-dc-mcp setup mcp.example.com     # ホスト名を固定したいとき�
 1. `gemini-dc-mcp info` を実行する
 2. 表示された Server URL、Client ID、Client Secret を Gemini のカスタム MCP に入力する
 3. 認可画面が開いたら、`info` に表示されたパスワードを入力する
+
+Gemini に表示される名前は `displayName` オプションで決まります（未指定ならプロジェクトのディレクトリ名）。OAuth の `resource_name` と認可画面のタイトルに使われ、`info` の「表示名」で確認できます。Gemini 側で名前を入力する欄がある場合は、そちらが優先されます。
 
 ## コマンド
 
@@ -91,11 +93,13 @@ gemini-dc-mcp setup mcp.example.com     # ホスト名を固定したいとき�
 | --- | --- | --- |
 | `autoStart` | `true` | コンテナ起動のたびに自動で立ち上げる |
 | `publicHostname` | `""` | 公開ホスト名（例: `mcp.example.com`）。空なら `setup` で固定したもの、それもなければ Cloudflare のルート設定から自動検出。トークンはオプションにしない |
+| `displayName` | `""` | Gemini に表示される名前。OAuth の `resource_name` と認可画面のタイトルに使う。空ならプロジェクトのディレクトリ名（80 文字まで） |
 | `authPort` | `8790` | OAuth ゲートのポート。Cloudflare の Public Hostname はここに向ける |
 | `gatewayPort` | `8791` | SuperGateway のポート |
-| `sessionTimeout` | `1800000` | MCP セッションの無通信タイムアウト（ミリ秒）。セッションごとに Desktop Commander が 1 つ動く |
-| `accessTokenTtl` | `3600` | アクセストークンの有効期間（秒） |
-| `refreshTokenTtl` | `2592000` | リフレッシュトークンの有効期間（秒、30 日） |
+| `sessionTimeout` | `14400000` | MCP セッションの無通信タイムアウト（ミリ秒、既定 4 時間）。セッションごとに Desktop Commander が 1 つ動く。期限切れのセッション ID は 404 になる |
+| `accessTokenTtl` | `3600` | アクセストークンの有効期間（秒）。使用中は自動で延長し、無通信のときだけ切れる。600 以上を推奨 |
+| `refreshTokenTtl` | `2592000` | リフレッシュトークンの有効期間（秒、30 日）。`grant_type=refresh_token` で新しいペアを発行（ローテーション） |
+| `sseKeepaliveMs` | `10000` | 無通信の SSE に `: keepalive` を送る間隔（ミリ秒、1000〜60000）。Cloudflare の 100 秒無通信切断と、クライアント側の無通信タイムアウトの両方への対策 |
 | `allowedRedirectUris` | `""` | 許可する redirect URI（カンマ区切り）。空なら https の URI をすべて許可 |
 | `dataDir` | `.gemini-dc-mcp` | データの置き場所。ワークスペースからの相対パスか絶対パス |
 | `supergatewayVersion` | `latest` | supergateway の npm バージョン |
@@ -110,6 +114,33 @@ Node.js は `ghcr.io/devcontainers/features/node` から自動で入ります。
 - そのホスト名に Cloudflare Access（Zero Trust のログイン画面）をかけないでください。Gemini のサーバーが通れなくなります。Bot Fight Mode などで Gemini からの接続が止められる場合は、そのホスト名を除外してください。
 - トークンは devcontainer.json（`containerEnv` やオプション）に書かないでください。イメージや `docker inspect` に残ります。
 - Gemini のコールバック URL が分かったら、`allowedRedirectUris` に指定して絞ることをおすすめします。
+
+## 接続が切れる・応答が遅いときの確認
+
+`gemini-dc-mcp status` に実効値（トークン寿命、セッション、keepalive）が出ます。`gemini-dc-mcp logs auth` には `/mcp` の各リクエストと 401 の理由が残ります（トークンの値は出ません）。
+
+```
+2026-12-17T09:17:03.412Z mcp: 401 POST /mcp (expired 12s ago, session)
+2026-12-17T09:17:08.021Z mcp: 200 POST /mcp 15012ms (session)
+```
+
+| 症状 | 原因 | 対処 |
+| --- | --- | --- |
+| 使い始めの約 5 分後に `401` | `accessTokenTtl` が 300 秒などに設定されている。2.1.x 以前のビルドでも既定は 3600 秒なので、`devcontainer.json` の指定か、イメージに残った `feature.env` の値を疑う | `gemini-dc-mcp info` の「アクセストークン」で実効値を確認し、600 秒以上にする |
+| 約 60 分後に `401`（`DELETE /mcp` を含む） | アクセストークンの期限切れ。使用中は自動延長するので、無通信だったセッションで起きる | 401 には `WWW-Authenticate`（`resource_metadata` 付き）が付くので、クライアントは再認証に進める。更新に対応したクライアントは `grant_type=refresh_token` を使う |
+| `POST /mcp` が 15 秒前後で終わる | このフィーチャーにも supergateway 4.5.0 にも Desktop Commander 0.3.6 にも 15 秒のタイマーはない。応答ヘッダーだけ返って本文が出ないあいだに、手前（クライアント側）が切ったと見られる | `sseKeepaliveMs`（既定 10 秒）で keepalive を流す。長い処理は `start_process` で起動し、`read_process_output` で継続して読む |
+| 100 秒で切れる | Cloudflare 無料プランは無通信 100 秒でストリームを終了する | `sseKeepaliveMs` の keepalive が 100 秒未満の間隔で流れる（既定 10 秒） |
+| `404`（セッションが見つからない） | `sessionTimeout` の期限切れ、または SuperGateway の再起動（セッションはメモリ上） | 既定を 4 時間に延長した。再起動した場合はクライアントが `initialize` からやり直す |
+
+Cloudflare のルートに `localhost` を書くと、cloudflared が `::1` を先に引いて接続に失敗してから IPv4 に落ちることがあります。ゲートは `127.0.0.1` と `[::1]` の両方で待ち受けますが、ルートには `127.0.0.1` を書いてください。
+
+## テスト
+
+```sh
+node --test src/gemini-dc-mcp/tests/auth-server.test.mjs
+```
+
+ゲートを実際に起動し、トークン発行・更新（ローテーション）・401 のヘッダー・SSE keepalive・無通信時の失効を確認します（Node 20 以上）。
 
 ## 1.x からの移行
 

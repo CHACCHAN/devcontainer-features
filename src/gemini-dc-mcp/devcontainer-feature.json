@@ -1,6 +1,6 @@
 {
     "id": "gemini-dc-mcp",
-    "version": "2.1.1",
+    "version": "2.3.0",
     "name": "Gemini Desktop Commander MCP",
     "description": "Expose Desktop Commander to Gemini Custom MCP via SuperGateway (stdio -> Streamable HTTP), a Node.js OAuth 2.1 gate, and a Cloudflare Tunnel on your own domain. Runtime data lives in <project>/.gemini-dc-mcp/.",
 
@@ -21,10 +21,15 @@
             "default": "",
             "description": "Public hostname of your Cloudflare Tunnel, e.g. mcp.example.com. Empty: the one fixed by `gemini-dc-mcp setup <hostname>`, else detected from the Cloudflare dashboard route to localhost:<authPort>. The tunnel token is never an option: it is asked in the terminal and stored in .gemini-dc-mcp/credentials.json."
         },
+        "displayName": {
+            "type": "string",
+            "default": "",
+            "description": "Name Gemini shows for this connector: the OAuth protected-resource `resource_name` and the title of the approval page. Empty: the project directory name (e.g. my-project). Up to 80 characters."
+        },
         "authPort": {
             "type": "string",
             "default": "8790",
-            "description": "Local port of the OAuth gate (point the tunnel's public hostname to http://localhost:<authPort>)."
+            "description": "Local port of the OAuth gate (point the tunnel's public hostname to http://127.0.0.1:<authPort>; the gate also answers on [::1] so a `localhost` route does not stall on IPv6)."
         },
         "gatewayPort": {
             "type": "string",
@@ -33,18 +38,23 @@
         },
         "sessionTimeout": {
             "type": "string",
-            "default": "1800000",
-            "description": "Idle timeout of a stateful MCP session in milliseconds. Each session runs its own Desktop Commander process."
+            "default": "14400000",
+            "description": "Idle timeout of a stateful MCP session in milliseconds (default 4 hours). Each session runs its own Desktop Commander process. A session that times out is gone: the next request with its id gets 404 and the client has to initialize again."
         },
         "accessTokenTtl": {
             "type": "string",
             "default": "3600",
-            "description": "OAuth access token lifetime in seconds."
+            "description": "OAuth access token lifetime in seconds (default 1 hour). A token that is used is renewed while its session is alive, so a conversation does not end when the token clock runs out; only an idle token expires. 600 or more is recommended."
         },
         "refreshTokenTtl": {
             "type": "string",
             "default": "2592000",
-            "description": "OAuth refresh token lifetime in seconds (default 30 days)."
+            "description": "OAuth refresh token lifetime in seconds (default 30 days). grant_type=refresh_token issues a new access + refresh pair (rotation)."
+        },
+        "sseKeepaliveMs": {
+            "type": "string",
+            "default": "10000",
+            "description": "Interval in milliseconds (1000-60000) at which an idle SSE stream gets a `: keepalive` comment line, so Cloudflare's 100s idle cut and client-side idle timeouts do not end a long tool call. Only idle streams are written to."
         },
         "allowedRedirectUris": {
             "type": "string",
