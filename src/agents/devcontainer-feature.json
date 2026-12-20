@@ -1,8 +1,8 @@
 {
     "id": "agents",
-    "version": "1.1.2",
+    "version": "1.2.0",
     "name": "AI agents",
-    "description": "AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, optionally Copilot, Amp, Gemini, Qwen) plus the tools agents rely on (ripgrep, fd, jq, gh, uv, sandbox, agent-browser). Works for any remote user.",
+    "description": "AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, optionally Copilot, Amp, Gemini, Qwen) plus the tools agents rely on (ripgrep, fd, jq, gh, uv, sandbox, agent-browser, and optional Blender + headless Blender MCP). Works for any remote user.",
 
     "dependsOn": {
         "ghcr.io/devcontainers/features/python:1": {
@@ -144,6 +144,35 @@
             "type": "boolean",
             "default": true,
             "description": "If the project has .agents/ and .claude/, make .claude/skills show .agents/skills (Claude Code is the only agent that does not read .agents/skills). Never touches the home directory."
+        },
+        "blender": {
+            "type": "boolean",
+            "default": false,
+            "description": "Install Blender and the headless Blender MCP server (blender-mcp). Off by default."
+        },
+        "blenderVersion": {
+            "type": "string",
+            "default": "5.2.6",
+            "proposals": [
+                "5.2.6",
+                "4.5.18",
+                "system"
+            ],
+            "description": "Blender version (X.Y.Z for official Linux x64 tarball, or system for distro package; arm64 falls back to distro package). Ignored when blender is false."
+        },
+        "blenderMcpVersion": {
+            "type": "string",
+            "default": "0.6.0",
+            "proposals": [
+                "0.6.0",
+                "latest"
+            ],
+            "description": "npm version of @el4cteo/rust-blender-mcp. Ignored when blender is false."
+        },
+        "mcpConfig": {
+            "type": "boolean",
+            "default": true,
+            "description": "When the project has .agents/ and feature-managed MCP servers (e.g. blender) are enabled, sync project MCP config (.agents/plugins/blender for Antigravity and non-destructively add to .mcp.json for Claude Code / Copilot CLI). Never touches the home directory."
         }
     }
 }

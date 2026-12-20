@@ -122,7 +122,7 @@ fi
 
 # ---- runtime helpers ----------------------------------------------------------
 mkdir -p "$SHARE_DIR/bin" "$SHARE_DIR/skills" "$SHARE_DIR/links"
-for f in agents-install agents-sync agents-extensions agents-entrypoint; do
+for f in agents-install agents-sync agents-extensions agents-entrypoint agents-mcp; do
     install -m 0755 "$FEATURE_DIR/bin/$f" "$SHARE_DIR/bin/$f"
     ln -sf "$SHARE_DIR/bin/$f" "/usr/local/bin/$f"
 done
@@ -154,6 +154,8 @@ BUILD_NPM_CLIS=""
         fi
     done
     echo "AGENTS_SKILL_LINKS=${SKILLLINKS:-true}"
+    echo "AGENTS_BLENDER=${BLENDER:-false}"
+    echo "AGENTS_MCP_CONFIG=${MCPCONFIG:-true}"
     echo "AGENTS_REMOTE_USER=$REMOTE_USER"
 } > "$SHARE_DIR/agents.env"
 
@@ -208,6 +210,14 @@ if [ -f /etc/bash.bashrc ] && ! grep -q agents-path.sh /etc/bash.bashrc; then
     printf '\n[ -r /etc/profile.d/agents-path.sh ] && . /etc/profile.d/agents-path.sh\n' >> /etc/bash.bashrc
 fi
 
+BROWSER_TMP=""
+BLENDER_TMP=""
+cleanup_tmp() {
+    if [ -n "${BROWSER_TMP:-}" ]; then rm -rf "$BROWSER_TMP"; fi
+    if [ -n "${BLENDER_TMP:-}" ]; then rm -rf "$BLENDER_TMP"; fi
+}
+trap cleanup_tmp EXIT
+
 # ---- agent-browser ----------------------------------------------------------
 BROWSER_VERSION="${BROWSER:-0.41.2}"
 if [ "$BROWSER_VERSION" != "none" ] && [ "$BROWSER_VERSION" != "false" ]; then
@@ -228,11 +238,12 @@ if [ "$BROWSER_VERSION" != "none" ] && [ "$BROWSER_VERSION" != "false" ]; then
     fi
 
     BROWSER_TMP=$(mktemp -d)
-    trap 'rm -rf "$BROWSER_TMP"' EXIT
     curl -fsSL --retry 3 \
         "https://github.com/vercel-labs/agent-browser/releases/download/${AGENT_BROWSER_VERSION}/agent-browser-${BROWSER_PLATFORM}-${BROWSER_ARCH}" \
         -o "$BROWSER_TMP/agent-browser"
     install -m 0755 "$BROWSER_TMP/agent-browser" /usr/local/bin/agent-browser
+    rm -rf "$BROWSER_TMP"
+    BROWSER_TMP=""
 
     # Bundled copy of the official skill; at container start agents-sync puts
     # it into the project's .agents/skills when the project has .agents/.
@@ -249,9 +260,112 @@ if [ "$BROWSER_VERSION" != "none" ] && [ "$BROWSER_VERSION" != "false" ]; then
             as_user 'agent-browser install'
             rm -rf /root/.agent-browser   # only the libraries were needed from the root run
         fi
-        [ "$PM" = apt ] && rm -rf /var/lib/apt/lists/*
+        if [ "$PM" = apt ]; then
+            rm -rf /var/lib/apt/lists/*
+            APT_UPDATED=""
+        fi
     fi
 fi
 
-[ "$PM" = apt ] && rm -rf /var/lib/apt/lists/*
+# ---- blender + blender-mcp --------------------------------------------------
+if [ "${BLENDER:-false}" = "true" ]; then
+    BLENDER_VERSION="${BLENDERVERSION:-5.2.6}"
+    if [ "$BLENDER_VERSION" != "system" ] && ! printf '%s\n' "$BLENDER_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+        echo "Invalid blenderVersion: $BLENDER_VERSION (expected X.Y.Z or system)" >&2
+        exit 1
+    fi
+    BLENDER_MCP_VERSION="${BLENDERMCPVERSION:-0.6.0}"
+    if ! printf '%s\n' "$BLENDER_MCP_VERSION" | grep -Eq '^[A-Za-z0-9._^~<>=-]+$'; then
+        echo "Invalid blenderMcpVersion: $BLENDER_MCP_VERSION" >&2
+        exit 1
+    fi
+
+    # Validate @el4cteo/rust-blender-mcp compatibility before heavy downloads.
+    if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+        echo "@el4cteo/rust-blender-mcp requires glibc >= 2.39 (Debian 13+, Ubuntu 24.04+, Fedora 40+); musl libc is not supported." >&2
+        exit 1
+    fi
+    GLIBC_VER="$(ldd --version 2>&1 | sed -n '1s/.*[[:space:]]\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    if [ -z "$GLIBC_VER" ] && command -v getconf >/dev/null 2>&1; then
+        GLIBC_VER="$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n '1s/.*[[:space:]]\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    fi
+    if [ -z "$GLIBC_VER" ]; then
+        echo "@el4cteo/rust-blender-mcp requires glibc >= 2.39 (Debian 13+, Ubuntu 24.04+, Fedora 40+); could not detect glibc version." >&2
+        exit 1
+    fi
+    GLIBC_MAJOR="${GLIBC_VER%%.*}"
+    GLIBC_MINOR="${GLIBC_VER#*.}"
+    GLIBC_MINOR="${GLIBC_MINOR%%.*}"
+    if [ "$GLIBC_MAJOR" -lt 2 ] || { [ "$GLIBC_MAJOR" -eq 2 ] && [ "$GLIBC_MINOR" -lt 39 ]; }; then
+        echo "@el4cteo/rust-blender-mcp requires glibc >= 2.39 (Debian 13+, Ubuntu 24.04+, Fedora 40+); found glibc $GLIBC_VER." >&2
+        exit 1
+    fi
+    command -v npm >/dev/null 2>&1 || { echo "npm is required for @el4cteo/rust-blender-mcp" >&2; exit 1; }
+
+    # Headless Blender runtime dependencies
+    case "$PM" in
+        apt)
+            pkg_install xz-utils libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
+                libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libice6
+            ;;
+        dnf|yum)
+            pkg_install xz mesa-libGL mesa-libEGL mesa-dri-drivers \
+                libXi libXxf86vm libXfixes libXrender libxkbcommon libSM libICE
+            ;;
+        *)
+            echo "Unsupported package manager for Blender runtime dependencies: ${PM:-none}" >&2
+            exit 1
+            ;;
+    esac
+
+    # Install Blender
+    if [ "$BLENDER_VERSION" != "system" ] && [ "$(uname -m)" = "x86_64" ]; then
+        BLENDER_MINOR="${BLENDER_VERSION%.*}"
+        BLENDER_TAR="blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+        BLENDER_URL_BASE="https://download.blender.org/release/Blender${BLENDER_MINOR}"
+        BLENDER_TMP="$(mktemp -d)"
+        curl -fsSL --retry 3 "${BLENDER_URL_BASE}/${BLENDER_TAR}" -o "$BLENDER_TMP/$BLENDER_TAR"
+        if command -v sha256sum >/dev/null 2>&1; then
+            curl -fsSL --retry 3 "${BLENDER_URL_BASE}/blender-${BLENDER_VERSION}.sha256" -o "$BLENDER_TMP/blender.sha256"
+            (
+                cd "$BLENDER_TMP"
+                awk -v f="$BLENDER_TAR" '($2 == f || $2 == "*" f) { print; found=1 } END { exit !found }' \
+                    blender.sha256 > expected.sha256
+                sha256sum -c expected.sha256
+            )
+        fi
+        rm -rf /opt/blender
+        mkdir -p /opt/blender
+        tar -xJf "$BLENDER_TMP/$BLENDER_TAR" --strip-components=1 -C /opt/blender
+        ln -sf /opt/blender/blender /usr/local/bin/blender
+        rm -rf "$BLENDER_TMP"
+        BLENDER_TMP=""
+    else
+        if [ "$BLENDER_VERSION" != "system" ]; then
+            echo "Note: official Blender Linux tarballs are x86_64-only (detected $(uname -m)); falling back to distro blender package."
+        fi
+        pkg_install blender
+    fi
+    blender --version
+
+    # Install headless Blender MCP server
+    npm install -g --no-fund --no-audit "@el4cteo/rust-blender-mcp@${BLENDER_MCP_VERSION}"
+    NPM_ROOT="$(npm root -g)"
+    chmod -R a+rX "$NPM_ROOT/@el4cteo"
+    for b in "$NPM_ROOT/@el4cteo"/rust-blender-mcp-linux-*/bin/rust-blender-mcp; do
+        if [ -f "$b" ]; then
+            chmod 0755 "$b"
+        fi
+    done
+    install -m 0755 "$FEATURE_DIR/bin/blender-mcp" "$SHARE_DIR/bin/blender-mcp"
+    ln -sf "$SHARE_DIR/bin/blender-mcp" /usr/local/bin/blender-mcp
+    /usr/local/bin/blender-mcp --version
+    if [ "$REMOTE_USER" != root ]; then
+        as_user '/usr/local/bin/blender-mcp --version'
+    fi
+fi
+
+if [ "$PM" = apt ]; then
+    rm -rf /var/lib/apt/lists/*
+fi
 

@@ -1,12 +1,11 @@
 {
     "id": "my-assets",
-    "version": "1.0.7",
+    "version": "1.0.8",
     "name": "MyAssets",
     "description": "My personal synchronization settings.",
 
     "dependsOn": {
         "ghcr.io/chacchan/devcontainer-features/agents:latest": {},
-        "ghcr.io/chacchan/devcontainer-features/gemini-dc-mcp:latest": {},
         "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
             "moby": false
         },

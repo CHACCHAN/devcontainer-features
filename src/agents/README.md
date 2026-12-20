@@ -72,6 +72,32 @@ AI エージェントの CLI と VS Code 拡張機能、エージェントがよ
 | `gh` | GitHub CLI。PR・Issue・CI の確認や操作 |
 | `uv`（`uvx`） | Python のパッケージ管理。`uvx` で Python 製の MCP サーバーやツールをインストールせずに実行できる |
 
+## Blender（既定オフ）
+
+`blender` を `true` にすると、ヘッドレス動作に対応した Blender と Blender MCP サーバー（`blender-mcp` / [`@el4cteo/rust-blender-mcp`](https://github.com/EL4CTEO/rust-blender-mcp)）を入れます。既定ではオフなので、有効にしない限り何も入りません（使い方の指示は MCP サーバーの `instructions` として接続時に自動で渡されるため、別個のスキルは同梱していません）。
+
+```jsonc
+"features": {
+    "ghcr.io/chacchan/devcontainer-features/agents:1": {
+        "blender": true
+    }
+}
+```
+
+| オプション | 既定値 | 内容 |
+| --- | --- | --- |
+| `blender` | `false` | `true` にすると Blender とヘッドレス対応の Blender MCP サーバー（`blender-mcp` / `@el4cteo/rust-blender-mcp`）を入れる |
+| `blenderVersion` | `5.2.6` | Blender のバージョン。Linux x86_64 は公式 tarball（`system` でディストロパッケージ）。arm64 はディストロパッケージへフォールバック。`blender` が `false` のときは無視される |
+| `blenderMcpVersion` | `0.6.0` | `@el4cteo/rust-blender-mcp` の npm バージョン。`blender` が `false` のときは無視される |
+| `mcpConfig` | `true` | プロジェクトに `.agents/` があり `blender: true` のとき、`agents-sync` が `.agents/plugins/blender/`（Antigravity 用、マーカー管理）と `.mcp.json`（Claude Code / Copilot CLI 用、既存設定を壊さず追記）を自動設定する。ホームディレクトリには触れない |
+
+- **動作要件（`glibc >= 2.39`）**: `blender: true` を使う場合、`@el4cteo/rust-blender-mcp` のビルド済みバイナリは `glibc >= 2.39` を必要とします（Debian 13 以降、Ubuntu 24.04 以降、Fedora 40 以降）。Debian 12 / Ubuntu 22.04 や Alpine（musl）ではビルド時にエラーになります。
+- **ヘッドレスレンダリング**: GPU が無いコンテナ（`/dev/dri` が無い環境）では、`blender-mcp` ラッパーが `EGL_PLATFORM=surfaceless` と `LIBGL_ALWAYS_SOFTWARE=1`（Mesa ソフトウェア GL）を自動で設定します。レンダリングは **Cycles CPU** を推奨します（EEVEE は Mesa `llvmpipe` で動作するため、重いシェーダーでは低速になります）。
+- **他 CLI 向けの MCP 設定補助（`agents-mcp`）**: Antigravity・Claude Code・Copilot CLI 以外の CLI（Codex、Gemini CLI、Qwen Code、OpenCode、Amp、Mistral Vibe など）は設定形式や既存設定とのマージ規則が異なるため自動書き換えはしません。代わりに `agents-mcp` コマンドで状態確認や設定スニペットの出力ができます。
+  - `agents-mcp status [プロジェクトルート]` — Blender / `blender-mcp` の導入状況、プロジェクトの設定状況、有効な CLI を表示
+  - `agents-mcp snippet [cli]` — 各 CLI 向けの設定コマンド・スニペットを表示（引数省略時は有効な CLI、`all` で全 CLI を表示）
+  - `agents-mcp sync [プロジェクトルート]` — `.agents/` があるプロジェクトへ `.agents/plugins/blender/` と `.mcp.json` を手動同期
+
 ## スキル
 
 プロジェクトに `.agents/` があるときだけ、コンテナ起動のたびに `agents-sync` が次のことを行います（`postStartCommand`）。`.agents/` が無いプロジェクトでは何もしません。ホームディレクトリ（`~/.agents`、`~/.claude` など）には一切触りません。
@@ -105,4 +131,4 @@ AI エージェントの CLI と VS Code 拡張機能、エージェントがよ
 - `~/.local/share/opencode` のように下の階層だけをマウントしても `~/.local` が root の所有にならないよう、`~/.local`、`~/.config`、`~/.cache` はビルド時にユーザーの所有で作っておきます。既に root の所有になっている場合は、起動時に `sudo` で親フォルダだけを直します。
 - ユーザー名は問いません。CLI はリモートユーザーのホームにインストールされ、`/usr/local/bin` か `/usr/local/share/agents/links` にリンクされるので、`PATH` の設定に頼らず見つかります。
 - Node.js（`ghcr.io/devcontainers/features/node`）と Python 3.12（`ghcr.io/devcontainers/features/python`）に依存します。
-- 手動で実行できるコマンド: `agents-sync [プロジェクトルート]`（自動インストールとスキルの同期）、`agents-extensions`（エディタ拡張機能のインストール）、`agents-install <cli>...`
+- 手動で実行できるコマンド: `agents-sync [プロジェクトルート]`（自動インストールとスキル・MCP 設定の同期）、`agents-mcp [status|snippet|sync]`（MCP サーバーの状態確認・設定スニペット出力・手動同期）、`agents-extensions`（エディタ拡張機能のインストール）、`agents-install <cli>...`

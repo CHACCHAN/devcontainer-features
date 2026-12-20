@@ -1,5 +1,8 @@
 # Gemini Desktop Commander MCP (`gemini-dc-mcp`)
 
+> [!WARNING]
+> この Feature は開発終了（非推奨）です。今後のアップデートやメンテナンスは行われません。
+
 [Desktop Commander](https://github.com/wonderwhy-er/DesktopCommanderMCP) を Gemini のカスタム MCP から使えるように、自分のドメインで公開します。
 
 ```

@@ -1,0 +1,56 @@
+#!/bin/sh
+# blender-mcp: thin wrapper around @el4cteo/rust-blender-mcp for headless
+# Dev Containers. Ensures PATH, BLENDER_PATH, and software GL defaults (when no
+# /dev/dri GPU device is present) are set before exec'ing the native binary.
+set -e
+
+for _d in /usr/local/share/nvm/current/bin /usr/local/bin; do
+    case ":$PATH:" in *":$_d:"*) ;; *) [ -d "$_d" ] && PATH="$_d:$PATH" ;; esac
+done
+export PATH
+
+if [ -z "${BLENDER_PATH:-}" ]; then
+    if [ -x /usr/local/bin/blender ]; then
+        BLENDER_PATH=/usr/local/bin/blender
+        export BLENDER_PATH
+    elif [ -x /opt/blender/blender ]; then
+        BLENDER_PATH=/opt/blender/blender
+        export BLENDER_PATH
+    fi
+fi
+
+if [ ! -d /dev/dri ]; then
+    : "${EGL_PLATFORM:=surfaceless}"
+    : "${LIBGL_ALWAYS_SOFTWARE:=1}"
+    export EGL_PLATFORM LIBGL_ALWAYS_SOFTWARE
+fi
+
+case "$(uname -m)" in
+    x86_64) _arch="x64" ;;
+    aarch64|arm64) _arch="arm64" ;;
+    *) _arch="" ;;
+esac
+
+try_exec_from_root() {
+    _root="$1"
+    shift
+    [ -n "$_root" ] || return 0
+    if [ -n "$_arch" ] && [ -x "$_root/@el4cteo/rust-blender-mcp-linux-${_arch}/bin/rust-blender-mcp" ]; then
+        exec "$_root/@el4cteo/rust-blender-mcp-linux-${_arch}/bin/rust-blender-mcp" "$@"
+    fi
+    for _bin in "$_root/@el4cteo"/rust-blender-mcp-linux-*/bin/rust-blender-mcp; do
+        if [ -x "$_bin" ]; then
+            exec "$_bin" "$@"
+        fi
+    done
+}
+
+for _root_dir in /usr/local/share/nvm/current/lib/node_modules /usr/local/lib/node_modules; do
+    try_exec_from_root "$_root_dir" "$@"
+done
+
+if command -v npm >/dev/null 2>&1; then
+    try_exec_from_root "$(npm root -g 2>/dev/null || true)" "$@"
+fi
+
+exec rust-blender-mcp "$@"

@@ -1,6 +1,8 @@
 #!/bin/sh
 set -e
 
+echo "gemini-dc-mcp: WARNING: This feature is deprecated and no longer maintained." >&2
+
 FEATURE_DIR="$(cd "$(dirname "$0")" && pwd)"
 SHARE_DIR=/usr/local/share/gemini-dc-mcp
 

@@ -16,6 +16,10 @@
 #      .claude/skills is made to show .agents/skills: a link to ../.agents/skills
 #      when missing or empty, otherwise one link per skill so your own Claude
 #      skills stay.
+# 3. Project MCP config (only when .agents/ exists, mcpConfig=true, and
+#    feature-managed MCP servers such as blender are enabled):
+#    - Delegates to agents-mcp sync to manage .agents/plugins/blender and
+#      non-destructively add blender to .mcp.json.
 #
 # Nothing in the home directory and no instruction file (AGENTS.md, CLAUDE.md,
 # ...) is ever created or changed: .agents/ and .claude/ are yours to set up.
@@ -156,5 +160,10 @@ if [ "${AGENTS_SKILL_LINKS:-true}" = "true" ] && [ -d "$PROJECT_ROOT/.claude" ] 
             esac
         done
     fi
+fi
+
+# ---- 3. project MCP config --------------------------------------------------
+if [ "${AGENTS_MCP_CONFIG:-true}" = "true" ] && [ "${AGENTS_BLENDER:-false}" = "true" ] && [ -x "$SHARE_DIR/bin/agents-mcp" ]; then
+    "$SHARE_DIR/bin/agents-mcp" sync "$PROJECT_ROOT"
 fi
 exit 0

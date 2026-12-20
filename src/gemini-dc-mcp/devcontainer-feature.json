@@ -1,8 +1,9 @@
 {
     "id": "gemini-dc-mcp",
-    "version": "2.3.0",
+    "version": "2.3.1",
     "name": "Gemini Desktop Commander MCP",
-    "description": "Expose Desktop Commander to Gemini Custom MCP via SuperGateway (stdio -> Streamable HTTP), a Node.js OAuth 2.1 gate, and a Cloudflare Tunnel on your own domain. Runtime data lives in <project>/.gemini-dc-mcp/.",
+    "deprecated": true,
+    "description": "[DEPRECATED] Development has ended and this feature is no longer maintained. Expose Desktop Commander to Gemini Custom MCP via SuperGateway (stdio -> Streamable HTTP), a Node.js OAuth 2.1 gate, and a Cloudflare Tunnel on your own domain. Runtime data lives in <project>/.gemini-dc-mcp/.",
 
     "dependsOn": {
         "ghcr.io/devcontainers/features/node:1": {}

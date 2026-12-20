@@ -1,0 +1,497 @@
+#!/bin/sh
+# agents-mcp <sync|status|snippet> [...]: manage project-level MCP config for
+# feature-managed MCP servers (currently blender-mcp).
+#
+# Never touches $HOME config files. Project writes are strictly opt-in (gated
+# on <project>/.agents/) and non-destructive:
+#   - <project>/.agents/plugins/blender/ is managed with .managed-by-agents-feature
+#     (user-owned dirs without the marker are left untouched).
+#   - <project>/.mcp.json is created or non-destructively updated to add
+#     mcpServers.blender; an existing blender entry or invalid JSON is never
+#     overwritten.
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SHARE_DIR="${AGENTS_SHARE_DIR:-/usr/local/share/agents}"
+MARKER=.managed-by-agents-feature
+
+# shellcheck source=/dev/null
+[ -f "$SHARE_DIR/agents.env" ] && . "$SHARE_DIR/agents.env"
+if [ -f "$SHARE_DIR/bin/agents-detect" ]; then
+    # shellcheck source=/dev/null
+    . "$SHARE_DIR/bin/agents-detect"
+elif [ -f "$SCRIPT_DIR/agents-detect" ]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/agents-detect"
+fi
+
+usage() {
+    cat <<'EOF'
+Usage:
+  agents-mcp sync [project-root]     Sync project MCP config when .agents/ exists
+  agents-mcp status [project-root]   Show Blender, blender-mcp, and project config status
+  agents-mcp snippet [cli|all]       Print setup commands/snippets for enabled CLIs or a specific CLI
+
+Supported CLI names for snippet:
+  claude, copilot, antigravity, codex, gemini, qwen, opencode, amp, mistral, all
+EOF
+}
+
+resolve_project_root() {
+    case "${1:-}" in
+        "") pwd ;;
+        *'${'*) return 1 ;;
+        *)
+            [ -d "$1" ] || return 1
+            (cd "$1" && pwd)
+            ;;
+    esac
+}
+
+has_blender_mcp() {
+    [ "${AGENTS_BLENDER:-false}" = "true" ] || command -v blender-mcp >/dev/null 2>&1 || [ -x /usr/local/bin/blender-mcp ]
+}
+
+sync_antigravity_plugin() {
+    _root="$1"
+    _dest="$_root/.agents/plugins/blender"
+
+    if [ -e "$_dest" ] && [ ! -f "$_dest/$MARKER" ]; then
+        return 0
+    fi
+
+    _tmp="$(mktemp -d)"
+    cat > "$_tmp/plugin.json" <<'EOF'
+{
+  "name": "blender",
+  "displayName": "Blender MCP",
+  "description": "Headless Blender MCP server (blender-mcp) managed by the agents devcontainer feature."
+}
+EOF
+    cat > "$_tmp/mcp_config.json" <<'EOF'
+{
+  "mcpServers": {
+    "blender": {
+      "command": "blender-mcp",
+      "args": []
+    }
+  }
+}
+EOF
+
+    if [ -d "$_dest" ] && diff -rq -x "$MARKER" "$_tmp" "$_dest" >/dev/null 2>&1; then
+        rm -rf "$_tmp"
+        return 0
+    fi
+
+    rm -rf "$_dest"
+    mkdir -p "$_dest"
+    cp -R "$_tmp/." "$_dest/"
+    : > "$_dest/$MARKER"
+    rm -rf "$_tmp"
+    echo "agents-mcp: synced .agents/plugins/blender"
+}
+
+sync_dot_mcp_json() {
+    _root="$1"
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "agents-mcp: warning: python3 not found; skipping .mcp.json sync" >&2
+        return 0
+    fi
+
+    python3 - "$_root" <<'PYEOF'
+import json
+import os
+import stat
+import sys
+import tempfile
+
+project_root = sys.argv[1]
+target = os.path.join(project_root, ".mcp.json")
+entry = {
+    "type": "stdio",
+    "command": "blender-mcp",
+    "args": [],
+}
+
+existed = os.path.exists(target)
+orig_mode = None
+
+if existed:
+    try:
+        orig_mode = stat.S_IMODE(os.stat(target).st_mode)
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(
+            f"agents-mcp: warning: {target} is not valid JSON ({exc}); leaving untouched\n"
+        )
+        sys.exit(0)
+
+    if not isinstance(data, dict):
+        sys.stderr.write(
+            f"agents-mcp: warning: {target} root is not a JSON object; leaving untouched\n"
+        )
+        sys.exit(0)
+
+    servers = data.get("mcpServers")
+    if servers is None:
+        data["mcpServers"] = {"blender": entry}
+    elif not isinstance(servers, dict):
+        sys.stderr.write(
+            f'agents-mcp: warning: {target} "mcpServers" is not a JSON object; leaving untouched\n'
+        )
+        sys.exit(0)
+    elif "blender" in servers:
+        sys.exit(0)
+    else:
+        servers["blender"] = entry
+else:
+    data = {"mcpServers": {"blender": entry}}
+
+tmp_path = None
+try:
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=project_root,
+        prefix=".mcp.json.",
+        suffix=".tmp",
+        delete=False,
+    ) as tf:
+        tmp_path = tf.name
+        json.dump(data, tf, indent=2)
+        tf.write("\n")
+        tf.flush()
+
+    if orig_mode is not None:
+        os.chmod(tmp_path, orig_mode)
+    else:
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(tmp_path, 0o666 & ~umask)
+
+    os.replace(tmp_path, target)
+    tmp_path = None
+finally:
+    if tmp_path is not None:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+if existed:
+    print("agents-mcp: added blender to .mcp.json")
+else:
+    print("agents-mcp: created .mcp.json with blender")
+PYEOF
+}
+
+cmd_sync() {
+    if ! has_blender_mcp; then
+        return 0
+    fi
+    _root="$(resolve_project_root "${1:-}")" || return 0
+    [ -d "$_root/.agents" ] || return 0
+
+    sync_antigravity_plugin "$_root"
+    sync_dot_mcp_json "$_root"
+}
+
+cmd_status() {
+    _root=""
+    if [ -n "${1:-}" ]; then
+        _root="$(resolve_project_root "$1")" || {
+            echo "agents-mcp: invalid project root: $1" >&2
+            return 1
+        }
+    else
+        _root="$(pwd)"
+    fi
+
+    echo "Feature options:"
+    echo "  AGENTS_BLENDER=${AGENTS_BLENDER:-false}"
+    echo "  AGENTS_MCP_CONFIG=${AGENTS_MCP_CONFIG:-true}"
+
+    echo "Binaries:"
+    if _blender_bin="$(command -v blender 2>/dev/null)"; then
+        _blender_ver="$("$_blender_bin" --version 2>/dev/null | sed -n '1p' || true)"
+        echo "  blender: $_blender_bin (${_blender_ver:-version unknown})"
+    else
+        echo "  blender: not installed"
+    fi
+
+    if _mcp_bin="$(command -v blender-mcp 2>/dev/null)"; then
+        _mcp_ver="$("$_mcp_bin" --version 2>/dev/null | sed -n '1p' || true)"
+        echo "  blender-mcp: $_mcp_bin (${_mcp_ver:-version unknown})"
+    else
+        echo "  blender-mcp: not installed"
+    fi
+
+    echo "Project ($_root):"
+    if [ -d "$_root/.agents" ]; then
+        echo "  .agents/: present"
+    else
+        echo "  .agents/: absent (auto-sync inactive)"
+    fi
+
+    if [ -d "$_root/.agents/plugins/blender" ]; then
+        if [ -f "$_root/.agents/plugins/blender/$MARKER" ]; then
+            echo "  .agents/plugins/blender: present (managed)"
+        else
+            echo "  .agents/plugins/blender: present (user-owned)"
+        fi
+    else
+        echo "  .agents/plugins/blender: absent"
+    fi
+
+    if [ -f "$_root/.mcp.json" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            _mcp_state="$(python3 - "$_root/.mcp.json" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print("invalid JSON")
+    sys.exit(0)
+if not isinstance(data, dict):
+    print("invalid JSON (not an object)")
+elif isinstance(data.get("mcpServers"), dict) and "blender" in data["mcpServers"]:
+    print("present (contains blender)")
+else:
+    print("present (no blender entry)")
+PYEOF
+)"
+            echo "  .mcp.json: $_mcp_state"
+        else
+            echo "  .mcp.json: present"
+        fi
+    else
+        echo "  .mcp.json: absent"
+    fi
+
+    echo "Enabled agent CLIs:"
+    _enabled=""
+    for _v in ${AGENT_VARS:-CLAUDE CODEX ANTIGRAVITY OPENCODE MISTRAL COPILOT AMP GEMINI QWEN}; do
+        if command -v enabled >/dev/null 2>&1 && enabled "$_v"; then
+            _cli="$(printf '%s' "$_v" | tr 'A-Z' 'a-z')"
+            _enabled="${_enabled:+$_enabled }$_cli"
+        fi
+    done
+    if [ -n "$_enabled" ]; then
+        echo "  $_enabled"
+    else
+        echo "  (none detected)"
+    fi
+}
+
+print_snippet() {
+    case "$1" in
+        claude)
+            cat <<'EOF'
+[claude] Claude Code
+  Auto-synced into .mcp.json when .agents/ exists (or run):
+    claude mcp add --scope project blender -- blender-mcp
+  .mcp.json:
+    {
+      "mcpServers": {
+        "blender": {
+          "type": "stdio",
+          "command": "blender-mcp",
+          "args": []
+        }
+      }
+    }
+EOF
+            ;;
+        copilot)
+            cat <<'EOF'
+[copilot] GitHub Copilot CLI
+  Auto-synced into .mcp.json when .agents/ exists (trusted project dirs):
+    {
+      "mcpServers": {
+        "blender": {
+          "type": "stdio",
+          "command": "blender-mcp",
+          "args": []
+        }
+      }
+    }
+EOF
+            ;;
+        antigravity)
+            cat <<'EOF'
+[antigravity] Antigravity
+  Auto-synced into .agents/plugins/blender/ when .agents/ exists.
+  .agents/plugins/blender/mcp_config.json:
+    {
+      "mcpServers": {
+        "blender": {
+          "command": "blender-mcp",
+          "args": []
+        }
+      }
+    }
+EOF
+            ;;
+        codex)
+            cat <<'EOF'
+[codex] Codex CLI
+  CLI:
+    codex mcp add blender -- blender-mcp
+  Or project .codex/config.toml (trusted dir):
+    [mcp_servers.blender]
+    command = "blender-mcp"
+    args = []
+EOF
+            ;;
+        gemini)
+            cat <<'EOF'
+[gemini] Gemini CLI
+  CLI:
+    gemini mcp add --scope project blender blender-mcp
+  Or project .gemini/settings.json:
+    {
+      "mcpServers": {
+        "blender": {
+          "command": "blender-mcp",
+          "args": []
+        }
+      }
+    }
+EOF
+            ;;
+        qwen)
+            cat <<'EOF'
+[qwen] Qwen Code
+  CLI:
+    qwen mcp add --scope project blender blender-mcp
+  Or project .qwen/settings.json:
+    {
+      "mcpServers": {
+        "blender": {
+          "command": "blender-mcp",
+          "args": []
+        }
+      }
+    }
+EOF
+            ;;
+        opencode)
+            cat <<'EOF'
+[opencode] OpenCode
+  CLI:
+    opencode mcp add
+  Or project opencode.json:
+    {
+      "mcp": {
+        "servers": {
+          "blender": {
+            "type": "local",
+            "command": ["blender-mcp"]
+          }
+        }
+      }
+    }
+EOF
+            ;;
+        amp)
+            cat <<'EOF'
+[amp] Amp CLI
+  CLI:
+    amp mcp add --workspace blender -- blender-mcp
+  Or project .amp/settings.json:
+    {
+      "amp.mcpServers": {
+        "blender": {
+          "command": "blender-mcp",
+          "args": []
+        }
+      }
+    }
+EOF
+            ;;
+        mistral)
+            cat <<'EOF'
+[mistral] Mistral Vibe
+  CAUTION: A project .vibe/config.toml replaces (does NOT merge) global
+  ~/.vibe/config.toml [[mcp_servers]] entries. Include any global MCP servers
+  you want to keep, or add this entry to ~/.vibe/config.toml instead:
+    [[mcp_servers]]
+    name = "blender"
+    transport = "stdio"
+    command = "blender-mcp"
+    args = []
+EOF
+            ;;
+        *)
+            echo "agents-mcp: unknown CLI '$1' (expected: claude, copilot, antigravity, codex, gemini, qwen, opencode, amp, mistral, all)" >&2
+            return 1
+            ;;
+    esac
+}
+
+ALL_CLIS="claude copilot antigravity codex gemini qwen opencode amp mistral"
+
+cmd_snippet() {
+    _target="${1:-}"
+    if [ -n "$_target" ]; then
+        _norm="$(printf '%s' "$_target" | tr 'A-Z' 'a-z')"
+        if [ "$_norm" = "all" ]; then
+            _first=1
+            for _c in $ALL_CLIS; do
+                [ "$_first" -eq 1 ] || echo ""
+                _first=0
+                print_snippet "$_c"
+            done
+            return 0
+        fi
+        print_snippet "$_norm"
+        return $?
+    fi
+
+    _list=""
+    for _c in $ALL_CLIS; do
+        _v="$(printf '%s' "$_c" | tr 'a-z' 'A-Z')"
+        if command -v enabled >/dev/null 2>&1 && enabled "$_v"; then
+            _list="${_list:+$_list }$_c"
+        fi
+    done
+
+    if [ -z "$_list" ]; then
+        echo "# No enabled agent CLIs detected; showing snippets for all CLIs:"
+        echo ""
+        _list="$ALL_CLIS"
+    fi
+
+    _first=1
+    for _c in $_list; do
+        [ "$_first" -eq 1 ] || echo ""
+        _first=0
+        print_snippet "$_c"
+    done
+}
+
+case "${1:-}" in
+    sync)
+        shift
+        cmd_sync "${1:-}"
+        ;;
+    status)
+        shift
+        cmd_status "${1:-}"
+        ;;
+    snippet)
+        shift
+        cmd_snippet "${1:-}"
+        ;;
+    -h|--help|help|"")
+        usage
+        ;;
+    *)
+        echo "agents-mcp: unknown subcommand '$1'" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
