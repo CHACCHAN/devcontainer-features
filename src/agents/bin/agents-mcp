@@ -79,7 +79,8 @@ EOF
 }
 EOF
 
-    if [ -d "$_dest" ] && diff -rq -x "$MARKER" "$_tmp" "$_dest" >/dev/null 2>&1; then
+    : > "$_tmp/$MARKER"
+    if [ -d "$_dest" ] && command -v diff >/dev/null 2>&1 && diff -rq "$_tmp" "$_dest" >/dev/null 2>&1; then
         rm -rf "$_tmp"
         return 0
     fi
@@ -87,7 +88,6 @@ EOF
     rm -rf "$_dest"
     mkdir -p "$_dest"
     cp -R "$_tmp/." "$_dest/"
-    : > "$_dest/$MARKER"
     rm -rf "$_tmp"
     echo "agents-mcp: synced .agents/plugins/blender"
 }

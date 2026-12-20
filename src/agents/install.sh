@@ -25,15 +25,24 @@ export PATH
 
 NODE_TMP=""
 UV_TMP=""
-BROWSER_TMP=""
+NPM_CACHE_TMP="$(mktemp -d)"
 BLENDER_TMP=""
+ROOT_NPM_EXISTED=0
+[ -e /root/.npm ] && ROOT_NPM_EXISTED=1
 cleanup_tmp() {
     if [ -n "${NODE_TMP:-}" ]; then rm -rf "$NODE_TMP"; fi
     if [ -n "${UV_TMP:-}" ]; then rm -rf "$UV_TMP"; fi
-    if [ -n "${BROWSER_TMP:-}" ]; then rm -rf "$BROWSER_TMP"; fi
+    if [ -n "${NPM_CACHE_TMP:-}" ]; then rm -rf "$NPM_CACHE_TMP"; fi
     if [ -n "${BLENDER_TMP:-}" ]; then rm -rf "$BLENDER_TMP"; fi
+    if [ "${ROOT_NPM_EXISTED:-1}" -eq 0 ] && [ -e /root/.npm ]; then rm -rf /root/.npm; fi
 }
 trap cleanup_tmp EXIT
+
+# Keep root's npm cache and debug logs out of /root/.npm during build.
+NPM_CONFIG_CACHE="$NPM_CACHE_TMP"
+NPM_CONFIG_LOGS_MAX=0
+NPM_CONFIG_UPDATE_NOTIFIER=false
+export NPM_CONFIG_CACHE NPM_CONFIG_LOGS_MAX NPM_CONFIG_UPDATE_NOTIFIER
 
 as_user() {
     su - "$REMOTE_USER" -c "$1"
@@ -57,6 +66,20 @@ for t in $TOOLS; do
         *) echo "Unknown tool: $t (expected ripgrep,fd,jq,gh,uv or none)" >&2; exit 1 ;;
     esac
 done
+
+validate_bool() {
+    case "$2" in
+        true|false) ;;
+        *) echo "Invalid value for $1: $2 (expected true or false)" >&2; exit 1 ;;
+    esac
+}
+validate_bool node "${NODE:-true}"
+validate_bool python "${PYTHON:-true}"
+validate_bool sandbox "${SANDBOX:-true}"
+validate_bool browserInstall "${BROWSERINSTALL:-true}"
+validate_bool skillLinks "${SKILLLINKS:-true}"
+validate_bool blender "${BLENDER:-false}"
+validate_bool mcpConfig "${MCPCONFIG:-true}"
 
 # ---- system packages --------------------------------------------------------
 if command -v apt-get >/dev/null 2>&1; then PM=apt
@@ -137,10 +160,6 @@ if has_tool uv && ! command -v uv >/dev/null 2>&1; then
 fi
 
 # ---- Node.js (optional, default true) ---------------------------------------
-case "${NODE:-true}" in
-    true|false) ;;
-    *) echo "Invalid value for node: ${NODE} (expected true or false)" >&2; exit 1 ;;
-esac
 if [ "${NODE:-true}" = "true" ]; then
     NODE_VERSION="${NODEVERSION:-lts}"
     case "$NODE_VERSION" in
@@ -248,6 +267,12 @@ if [ "${NODE:-true}" = "true" ]; then
                 fi
             done
             case ":$PATH:" in *":/opt/node/bin:"*) ;; *) PATH="/opt/node/bin:$PATH"; export PATH ;; esac
+            # Official Linux Node.js builds (e.g. Node 26+) dynamically link libatomic.so.1
+            case "$PM" in
+                apt) pkg_install libatomic1 ;;
+                dnf|yum) pkg_install libatomic ;;
+                apk) pkg_install libatomic libstdc++ ;;
+            esac
         fi
         rm -rf "$NODE_TMP"
         NODE_TMP=""
@@ -257,10 +282,6 @@ if [ "${NODE:-true}" = "true" ]; then
 fi
 
 # ---- Python (optional, default true) ----------------------------------------
-case "${PYTHON:-true}" in
-    true|false) ;;
-    *) echo "Invalid value for python: ${PYTHON} (expected true or false)" >&2; exit 1 ;;
-esac
 if [ "${PYTHON:-true}" = "true" ]; then
     PYTHON_VERSION="${PYTHONVERSION:-3.12}"
     case "$PYTHON_VERSION" in
@@ -384,7 +405,7 @@ rm -f "$BINS_BEFORE" "$BINS_AFTER"
 
 # Also put the per-user bin directories on PATH for login and interactive shells.
 cat > /etc/profile.d/agents-path.sh <<'PROFILE'
-for d in "$HOME/.local/bin" "$HOME/.opencode/bin" "$HOME/.amp/bin" /opt/node/bin /usr/local/share/agents/links; do
+for d in "$HOME/.local/bin" "$HOME/.opencode/bin" "$HOME/.antigravity/bin" "$HOME/.amp/bin" "$HOME/bin" /opt/node/bin /usr/local/share/agents/links; do
     case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
 done
 export PATH
@@ -394,51 +415,125 @@ if [ -f /etc/bash.bashrc ] && ! grep -q agents-path.sh /etc/bash.bashrc; then
     printf '\n[ -r /etc/profile.d/agents-path.sh ] && . /etc/profile.d/agents-path.sh\n' >> /etc/bash.bashrc
 fi
 
-# ---- agent-browser ----------------------------------------------------------
-BROWSER_VERSION="${BROWSER:-0.41.2}"
+# ---- Playwright CLI (@playwright/cli) ---------------------------------------
+# Always create PLAYWRIGHT_BROWSERS_PATH owned by the remote user so non-root
+# users can install browsers later even when browser=none or browserInstall=false.
+mkdir -p /opt/ms-playwright
+chown "$REMOTE_USER:$REMOTE_GROUP" /opt/ms-playwright
+chmod 0755 /opt/ms-playwright
+
+BROWSER_VERSION="${BROWSER:-0.1.27}"
 if [ "$BROWSER_VERSION" != "none" ] && [ "$BROWSER_VERSION" != "false" ]; then
     BROWSER_VERSION="${BROWSER_VERSION#v}"
-    if ! printf '%s\n' "$BROWSER_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-        echo "Invalid browser version: $BROWSER_VERSION (expected X.Y.Z or none)" >&2
+    if [ "$BROWSER_VERSION" != "latest" ] && ! printf '%s\n' "$BROWSER_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$'; then
+        echo "Invalid browser version: $BROWSER_VERSION (expected X.Y.Z, latest, or none)" >&2
         exit 1
     fi
-    AGENT_BROWSER_VERSION="v${BROWSER_VERSION}"
-    case "$(uname -m)" in
-        x86_64) BROWSER_ARCH="x64" ;;
-        aarch64|arm64) BROWSER_ARCH="arm64" ;;
-        *) echo "Unsupported agent-browser architecture: $(uname -m)" >&2; exit 1 ;;
+
+    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+        echo "Node.js >= 20 and npm are required for @playwright/cli (set node: true, provide Node.js >= 20 in the base image, or set browser: \"none\")." >&2
+        exit 1
+    fi
+    NODE_RAW_VER="$(node -v 2>/dev/null || true)"
+    NODE_MAJOR="${NODE_RAW_VER#v}"
+    NODE_MAJOR="${NODE_MAJOR%%.*}"
+    case "$NODE_MAJOR" in
+        ''|*[!0-9]*)
+            echo "Could not determine Node.js version from 'node -v' (${NODE_RAW_VER:-empty}); Node.js >= 20 is required for @playwright/cli (set node: true, provide Node.js >= 20 in the base image, or set browser: \"none\")." >&2
+            exit 1
+            ;;
     esac
-    BROWSER_PLATFORM="linux"
-    if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
-        BROWSER_PLATFORM="linux-musl"
+    if [ "$NODE_MAJOR" -lt 20 ]; then
+        echo "Node.js >= 20 is required for @playwright/cli; found ${NODE_RAW_VER} (set node: true, provide Node.js >= 20 in the base image, or set browser: \"none\")." >&2
+        exit 1
     fi
 
-    BROWSER_TMP=$(mktemp -d)
-    curl -fsSL --retry 3 \
-        "https://github.com/vercel-labs/agent-browser/releases/download/${AGENT_BROWSER_VERSION}/agent-browser-${BROWSER_PLATFORM}-${BROWSER_ARCH}" \
-        -o "$BROWSER_TMP/agent-browser"
-    install -m 0755 "$BROWSER_TMP/agent-browser" /usr/local/bin/agent-browser
-    rm -rf "$BROWSER_TMP"
-    BROWSER_TMP=""
+    npm install -g --no-fund --no-audit "@playwright/cli@${BROWSER_VERSION}"
+    NPM_ROOT="$(npm root -g)"
+    if [ -d /opt/node ]; then
+        chown -R "$REMOTE_USER:$REMOTE_GROUP" /opt/node/lib/node_modules /opt/node/bin
+        chmod -R a+rX /opt/node
+    fi
+    if [ -d "$NPM_ROOT/@playwright" ]; then
+        chmod -R a+rX "$NPM_ROOT/@playwright"
+    fi
+
+    PW_CLI_BIN="$(command -v playwright-cli 2>/dev/null || true)"
+    if [ -z "$PW_CLI_BIN" ]; then
+        NPM_PREFIX="$(npm prefix -g)"
+        if [ -x "$NPM_PREFIX/bin/playwright-cli" ]; then
+            PW_CLI_BIN="$NPM_PREFIX/bin/playwright-cli"
+        fi
+    fi
+    if [ -z "$PW_CLI_BIN" ] || [ ! -x "$PW_CLI_BIN" ]; then
+        echo "playwright-cli binary not found after installing @playwright/cli@${BROWSER_VERSION}" >&2
+        exit 1
+    fi
+    mkdir -p /usr/local/bin
+    if [ "$PW_CLI_BIN" != "/usr/local/bin/playwright-cli" ]; then
+        ln -sf "$PW_CLI_BIN" /usr/local/bin/playwright-cli
+    fi
 
     # Bundled copy of the official skill; at container start agents-sync puts
     # it into the project's .agents/skills when the project has .agents/.
-    mkdir -p "$SHARE_DIR/skills/agent-browser"
-    curl -fsSL --retry 3 \
-        "https://raw.githubusercontent.com/vercel-labs/agent-browser/${AGENT_BROWSER_VERSION}/skills/agent-browser/SKILL.md" \
-        -o "$SHARE_DIR/skills/agent-browser/SKILL.md"
+    PW_SKILL_SRC="$NPM_ROOT/@playwright/cli/skills/playwright-cli"
+    if [ ! -d "$PW_SKILL_SRC" ] || [ ! -f "$PW_SKILL_SRC/SKILL.md" ]; then
+        echo "Bundled playwright-cli skill not found at $PW_SKILL_SRC" >&2
+        exit 1
+    fi
+    rm -rf "$SHARE_DIR/skills/playwright-cli"
+    mkdir -p "$SHARE_DIR/skills/playwright-cli"
+    cp -R "$PW_SKILL_SRC/." "$SHARE_DIR/skills/playwright-cli/"
     chmod -R a+rX "$SHARE_DIR/skills"
 
+    /usr/local/bin/playwright-cli --version
+    if [ "$REMOTE_USER" != root ]; then
+        as_user '/usr/local/bin/playwright-cli --version'
+    fi
+
     if [ "${BROWSERINSTALL:-true}" = "true" ]; then
-        # System libraries need root; the browser itself goes to the user's cache.
-        agent-browser install --with-deps
-        if [ "$REMOTE_USER" != root ]; then
-            as_user 'agent-browser install'
-            rm -rf /root/.agent-browser   # only the libraries were needed from the root run
+        if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+            echo "Playwright Chromium requires glibc (musl libc is not supported with browserInstall: true). Set browserInstall: false, install distro chromium (e.g. apk add chromium), and set PLAYWRIGHT_MCP_EXECUTABLE_PATH=/usr/bin/chromium-browser." >&2
+            exit 1
         fi
-        if [ "$PM" = apt ]; then
-            rm -rf /var/lib/apt/lists/*
-            APT_UPDATED=""
+        PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+        export PLAYWRIGHT_BROWSERS_PATH
+        case "$PM" in
+            apt)
+                /usr/local/bin/playwright-cli install-browser chromium --with-deps
+                APT_UPDATED=""
+                pkg_install libegl1 libgles2 libgl1 libgl1-mesa-dri libvulkan1
+                ;;
+            dnf|yum)
+                pkg_install alsa-lib atk at-spi2-atk at-spi2-core cairo cups-libs dbus-libs \
+                    libdrm mesa-libgbm glib2 nspr nss pango libX11 libxcb libXcomposite \
+                    libXdamage libXext libXfixes libxkbcommon libXrandr mesa-libEGL \
+                    mesa-libGL mesa-dri-drivers vulkan-loader fontconfig freetype liberation-fonts
+                /usr/local/bin/playwright-cli install-browser chromium
+                ;;
+            *)
+                echo "Unsupported package manager for Playwright Chromium dependencies: ${PM:-none} (set browserInstall: false to manage browser dependencies manually)" >&2
+                exit 1
+                ;;
+        esac
+        chown -R "$REMOTE_USER:$REMOTE_GROUP" /opt/ms-playwright
+        chmod -R a+rX /opt/ms-playwright
+
+        PW_CHROMIUM_BIN=""
+        for b in /opt/ms-playwright/chromium-*/chrome-linux*/chrome; do
+            if [ -x "$b" ]; then
+                PW_CHROMIUM_BIN="$b"
+                break
+            fi
+        done
+        if [ -z "$PW_CHROMIUM_BIN" ]; then
+            echo "Playwright Chromium binary not found under /opt/ms-playwright/chromium-*/chrome-linux*/chrome" >&2
+            exit 1
+        fi
+        if [ ! -e /usr/local/bin/chromium ] || [ -L /usr/local/bin/chromium ]; then
+            ln -sfn "$PW_CHROMIUM_BIN" /usr/local/bin/chromium
+        else
+            echo "Skip linking $PW_CHROMIUM_BIN: /usr/local/bin/chromium already exists"
         fi
     fi
 fi
@@ -529,6 +624,7 @@ if [ "${BLENDER:-false}" = "true" ]; then
     NPM_ROOT="$(npm root -g)"
     if [ -d /opt/node ]; then
         chown -R "$REMOTE_USER:$REMOTE_GROUP" /opt/node/lib/node_modules /opt/node/bin
+        chmod -R a+rX /opt/node
     fi
     chmod -R a+rX "$NPM_ROOT/@el4cteo"
     for b in "$NPM_ROOT/@el4cteo"/rust-blender-mcp-linux-*/bin/rust-blender-mcp; do

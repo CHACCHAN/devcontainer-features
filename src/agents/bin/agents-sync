@@ -8,10 +8,10 @@
 # 2. Project skills, only when the project has a .agents/ directory:
 #    - .agents/skills is the single source of truth. Codex, OpenCode, Mistral
 #      Vibe, Gemini CLI, Antigravity and Copilot CLI read it natively.
-#    - The skills bundled by this feature (agent-browser's official SKILL.md)
-#      are copied into .agents/skills/<name>, with a marker file so a later
-#      version can update them. A skill of the same name without the marker
-#      is yours and is left alone.
+#    - The skills bundled by this feature (e.g. playwright-cli) are copied
+#      into .agents/skills/<name>, with a marker file so a later version can
+#      update or prune them. A skill of the same name without the marker is
+#      yours and is left alone.
 #    - Claude Code reads only .claude/skills, so if the project has .claude/,
 #      .claude/skills is made to show .agents/skills: a link to ../.agents/skills
 #      when missing or empty, otherwise one link per skill so your own Claude
@@ -112,11 +112,29 @@ fi
 [ -n "$PROJECT_ROOT" ] && [ -d "$PROJECT_ROOT/.agents" ] || exit 0
 CANON="$PROJECT_ROOT/.agents/skills"
 
+dirs_match() { # <srcdir> <destdir> (ignores $MARKER in destdir)
+    [ -d "$2" ] || return 1
+    command -v diff >/dev/null 2>&1 || return 1
+    if diff -rq -x "$MARKER" "$1" "$1" >/dev/null 2>&1; then
+        diff -rq -x "$MARKER" "$1" "$2" >/dev/null 2>&1
+        return $?
+    fi
+    # BusyBox diff lacks -x; compare against a marker-free copy if -rq works.
+    diff -rq "$1" "$1" >/dev/null 2>&1 || return 1
+    _dm_tmp="$(mktemp -d)"
+    cp -R "$2/." "$_dm_tmp/"
+    rm -f "$_dm_tmp/$MARKER"
+    _dm_rc=0
+    diff -rq "$1" "$_dm_tmp" >/dev/null 2>&1 || _dm_rc=$?
+    rm -rf "$_dm_tmp"
+    return "$_dm_rc"
+}
+
 copy_skill() { # <srcdir> <destdir>
     if [ -e "$2" ] && [ ! -f "$2/$MARKER" ]; then
         return 0                        # your own skill of the same name
     fi
-    if diff -rq -x "$MARKER" "$1" "$2" >/dev/null 2>&1; then
+    if dirs_match "$1" "$2"; then
         return 0                        # already up to date
     fi
     rm -rf "$2"
@@ -127,10 +145,23 @@ copy_skill() { # <srcdir> <destdir>
 }
 
 if [ -d "$SRC" ]; then
-    mkdir -p "$CANON"
     for skill in "$SRC"/*/; do
         [ -d "$skill" ] || continue
+        mkdir -p "$CANON"
         copy_skill "${skill%/}" "$CANON/$(basename "$skill")"
+    done
+fi
+
+# Prune stale feature-managed skills that are no longer bundled
+if [ -d "$CANON" ]; then
+    for existing in "$CANON"/*/; do
+        existing_dir="${existing%/}"
+        [ -d "$existing_dir" ] && [ ! -L "$existing_dir" ] || continue
+        name="$(basename "$existing_dir")"
+        if [ -f "$existing_dir/$MARKER" ] && [ ! -d "$SRC/$name" ]; then
+            rm -rf "$existing_dir"
+            echo "agents-sync: removed stale ${existing_dir#"$PROJECT_ROOT"/}"
+        fi
     done
 fi
 

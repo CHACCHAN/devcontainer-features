@@ -11,23 +11,31 @@ SHARE_DIR=/usr/local/share/agents
 # shellcheck source=/dev/null
 [ -f "$SHARE_DIR/agents.env" ] && . "$SHARE_DIR/agents.env"
 
+BOOT_CMD='
+    /usr/local/share/agents/bin/agents-sync
+    . /usr/local/share/agents/bin/agents-detect
+    # wait up to 15 minutes for an editor server, then add extensions
+    i=0
+    while [ $i -lt 180 ]; do
+        if [ -n "$(editor_server_clis)" ]; then
+            sleep 20   # let VS Code finish installing its own extensions
+            /usr/local/share/agents/bin/agents-extensions
+            break
+        fi
+        i=$((i + 1)); sleep 5
+    done
+'
+
 if [ -n "${AGENTS_REMOTE_USER:-}" ] && id "$AGENTS_REMOTE_USER" >/dev/null 2>&1; then
-    (
-        su - "$AGENTS_REMOTE_USER" -c '
-            /usr/local/share/agents/bin/agents-sync
-            . /usr/local/share/agents/bin/agents-detect
-            # wait up to 15 minutes for an editor server, then add extensions
-            i=0
-            while [ $i -lt 180 ]; do
-                if [ -n "$(editor_server_clis)" ]; then
-                    sleep 20   # let VS Code finish installing its own extensions
-                    /usr/local/share/agents/bin/agents-extensions
-                    break
-                fi
-                i=$((i + 1)); sleep 5
-            done
-        ' >> /tmp/agents-boot.log 2>&1 &
-    ) </dev/null >/dev/null 2>&1
+    if [ "$(id -u)" = 0 ] && [ "$AGENTS_REMOTE_USER" != root ]; then
+        (
+            su - "$AGENTS_REMOTE_USER" -c "$BOOT_CMD" >> /tmp/agents-boot.log 2>&1 &
+        ) </dev/null >/dev/null 2>&1
+    else
+        (
+            sh -c "$BOOT_CMD" >> /tmp/agents-boot.log 2>&1 &
+        ) </dev/null >/dev/null 2>&1
+    fi
 fi
 
 exec "$@"

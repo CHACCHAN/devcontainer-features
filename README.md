@@ -2,7 +2,7 @@
 
 | Feature | 内容 |
 | --- | --- |
-| [`agents`](src/agents/README.md) | Claude Code / Codex / Antigravity / OpenCode / Mistral Vibe の CLI、agent-browser、任意で Blender + Blender MCP |
+| [`agents`](src/agents/README.md) | Claude Code / Codex / Antigravity / OpenCode / Mistral Vibe などの AI エージェント CLI、Node.js / Python ランタイム、Playwright CLI + Chromium、任意で Blender + Blender MCP |
 | [`my-assets`](src/my-assets/README.md) | 個人用の同期設定（マウント・ロケール・ツール） |
 
 ### 開発終了（非推奨）
