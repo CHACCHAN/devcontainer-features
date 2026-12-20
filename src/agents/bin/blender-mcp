@@ -4,7 +4,7 @@
 # /dev/dri GPU device is present) are set before exec'ing the native binary.
 set -e
 
-for _d in /usr/local/share/nvm/current/bin /usr/local/bin; do
+for _d in /opt/node/bin /usr/local/share/nvm/current/bin /usr/local/bin; do
     case ":$PATH:" in *":$_d:"*) ;; *) [ -d "$_d" ] && PATH="$_d:$PATH" ;; esac
 done
 export PATH
@@ -45,7 +45,7 @@ try_exec_from_root() {
     done
 }
 
-for _root_dir in /usr/local/share/nvm/current/lib/node_modules /usr/local/lib/node_modules; do
+for _root_dir in /opt/node/lib/node_modules /usr/local/share/nvm/current/lib/node_modules /usr/local/lib/node_modules; do
     try_exec_from_root "$_root_dir" "$@"
 done
 

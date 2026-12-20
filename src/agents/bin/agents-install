@@ -2,10 +2,10 @@
 # agents-install <cli>...: install agent CLIs for the current user.
 # Used at build time (via su as the remote user) and at container start for
 # CLIs set to "auto". Vendor installers write to the user's home; npm based
-# CLIs go to the global npm prefix (the node feature makes it group-writable).
+# CLIs go to the global npm prefix (/opt/node is owned by the remote user).
 set -e
 
-for d in "$HOME/.local/bin" /usr/local/share/nvm/current/bin; do
+for d in "$HOME/.local/bin" /opt/node/bin /usr/local/share/nvm/current/bin; do
     case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
 done
 export PATH

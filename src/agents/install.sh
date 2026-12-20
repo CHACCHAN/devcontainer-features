@@ -17,11 +17,23 @@ TOOLS="${TOOLS:-ripgrep,fd,jq,gh,uv}"
 [ "$TOOLS" = "none" ] && TOOLS=""
 TOOLS="$(printf '%s' "$TOOLS" | tr ',' ' ')"
 
-# Node from the node feature (npm based CLIs)
-for d in /usr/local/share/nvm/current/bin /usr/local/bin; do
+# Node from /opt/node or an external node feature (npm based CLIs)
+for d in /opt/node/bin /usr/local/share/nvm/current/bin /usr/local/bin; do
     case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
 done
 export PATH
+
+NODE_TMP=""
+UV_TMP=""
+BROWSER_TMP=""
+BLENDER_TMP=""
+cleanup_tmp() {
+    if [ -n "${NODE_TMP:-}" ]; then rm -rf "$NODE_TMP"; fi
+    if [ -n "${UV_TMP:-}" ]; then rm -rf "$UV_TMP"; fi
+    if [ -n "${BROWSER_TMP:-}" ]; then rm -rf "$BROWSER_TMP"; fi
+    if [ -n "${BLENDER_TMP:-}" ]; then rm -rf "$BLENDER_TMP"; fi
+}
+trap cleanup_tmp EXIT
 
 as_user() {
     su - "$REMOTE_USER" -c "$1"
@@ -81,6 +93,10 @@ pkg_name() {
 PACKAGES=""
 command -v curl >/dev/null 2>&1 || PACKAGES="$PACKAGES curl"
 command -v bash >/dev/null 2>&1 || PACKAGES="$PACKAGES bash"
+if [ "${NODE:-true}" = "true" ] || [ "${PYTHON:-true}" = "true" ]; then
+    command -v tar >/dev/null 2>&1 || PACKAGES="$PACKAGES tar"
+    command -v gzip >/dev/null 2>&1 || PACKAGES="$PACKAGES gzip"
+fi
 [ "$PM" = apt ] && { [ -f /etc/ssl/certs/ca-certificates.crt ] || PACKAGES="$PACKAGES ca-certificates"; }
 for t in ripgrep fd jq; do
     has_tool "$t" || continue
@@ -118,6 +134,170 @@ fi
 # uv / uvx: system-wide, without touching shell profiles
 if has_tool uv && ! command -v uv >/dev/null 2>&1; then
     curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
+fi
+
+# ---- Node.js (optional, default true) ---------------------------------------
+case "${NODE:-true}" in
+    true|false) ;;
+    *) echo "Invalid value for node: ${NODE} (expected true or false)" >&2; exit 1 ;;
+esac
+if [ "${NODE:-true}" = "true" ]; then
+    NODE_VERSION="${NODEVERSION:-lts}"
+    case "$NODE_VERSION" in
+        lts|latest|system) ;;
+        *)
+            if ! printf '%s\n' "$NODE_VERSION" | grep -Eq '^v?[0-9]+(\.[0-9]+(\.[0-9]+)?)?$'; then
+                echo "Invalid nodeVersion: $NODE_VERSION (expected lts, latest, system, major, major.minor, or X.Y.Z)" >&2
+                exit 1
+            fi
+            ;;
+    esac
+
+    if [ "$NODE_VERSION" = "system" ]; then
+        if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+            pkg_install nodejs npm
+        fi
+    else
+        case "$(uname -m)" in
+            x86_64) NODE_ARCH="x64" ;;
+            aarch64|arm64) NODE_ARCH="arm64" ;;
+            *) echo "Unsupported Node.js architecture: $(uname -m)" >&2; exit 1 ;;
+        esac
+        NODE_IS_MUSL=0
+        if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+            NODE_IS_MUSL=1
+        fi
+
+        NODE_TMP="$(mktemp -d)"
+        curl -fsSL --retry 3 "https://nodejs.org/dist/index.tab" -o "$NODE_TMP/index.tab"
+
+        NODE_QUERY="${NODE_VERSION#v}"
+        NODE_ROW="$(awk -F'\t' -v q="$NODE_QUERY" '
+            NR == 1 { next }
+            q == "lts" {
+                if ($10 != "-" && $1 !~ /-/) { print $1 "\t" $3; exit }
+            }
+            q == "latest" {
+                if ($1 !~ /-/) { print $1 "\t" $3; exit }
+            }
+            q ~ /^[0-9]+$/ {
+                if (index($1, "v" q ".") == 1 && $1 !~ /-/) { print $1 "\t" $3; exit }
+            }
+            q ~ /^[0-9]+\.[0-9]+$/ {
+                if (index($1, "v" q ".") == 1 && $1 !~ /-/) { print $1 "\t" $3; exit }
+            }
+            q ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ {
+                if ($1 == "v" q) { print $1 "\t" $3; exit }
+            }
+        ' "$NODE_TMP/index.tab")"
+
+        if [ -z "$NODE_ROW" ]; then
+            echo "Node.js version not found in index.tab: $NODE_VERSION" >&2
+            exit 1
+        fi
+        NODE_TAG="$(printf '%s' "$NODE_ROW" | cut -f1)"
+        NODE_FILES="$(printf '%s' "$NODE_ROW" | cut -f2)"
+
+        NODE_FLAVOR="linux-${NODE_ARCH}"
+        NODE_USE_DISTRO=0
+        if [ "$NODE_IS_MUSL" -eq 1 ]; then
+            case ",$NODE_FILES," in
+                *",linux-${NODE_ARCH}-musl,"*) NODE_FLAVOR="linux-${NODE_ARCH}-musl" ;;
+                *)
+                    echo "Note: official Node.js ${NODE_TAG} has no linux-${NODE_ARCH}-musl build; falling back to distro nodejs/npm package."
+                    NODE_USE_DISTRO=1
+                    ;;
+            esac
+        else
+            case ",$NODE_FILES," in
+                *",${NODE_FLAVOR},"*) ;;
+                *)
+                    echo "Official Node.js ${NODE_TAG} does not provide ${NODE_FLAVOR}." >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+
+        if [ "$NODE_USE_DISTRO" -eq 1 ]; then
+            pkg_install nodejs npm
+        else
+            NODE_ARCHIVE="node-${NODE_TAG}-${NODE_FLAVOR}.tar.gz"
+            curl -fsSL --retry 3 \
+                "https://nodejs.org/dist/${NODE_TAG}/${NODE_ARCHIVE}" \
+                -o "$NODE_TMP/${NODE_ARCHIVE}"
+            if command -v sha256sum >/dev/null 2>&1; then
+                curl -fsSL --retry 3 \
+                    "https://nodejs.org/dist/${NODE_TAG}/SHASUMS256.txt" \
+                    -o "$NODE_TMP/SHASUMS256.txt"
+                NODE_SHA_LINE="$(awk -v f="$NODE_ARCHIVE" '$2 == f || $2 == "*" f { print $1 "  " f; exit }' "$NODE_TMP/SHASUMS256.txt")"
+                if [ -z "$NODE_SHA_LINE" ]; then
+                    echo "SHA-256 entry for ${NODE_ARCHIVE} not found in SHASUMS256.txt" >&2
+                    exit 1
+                fi
+                (cd "$NODE_TMP" && printf '%s\n' "$NODE_SHA_LINE" | sha256sum -c -)
+            fi
+            rm -rf /opt/node
+            mkdir -p /opt/node
+            tar -xzf "$NODE_TMP/${NODE_ARCHIVE}" --strip-components=1 -C /opt/node
+            chown -R "$REMOTE_USER:$REMOTE_GROUP" /opt/node
+            chmod -R a+rX,u+w /opt/node
+            mkdir -p /usr/local/bin
+            for b in node npm npx corepack; do
+                if [ -x "/opt/node/bin/$b" ]; then
+                    ln -sf "/opt/node/bin/$b" "/usr/local/bin/$b"
+                fi
+            done
+            case ":$PATH:" in *":/opt/node/bin:"*) ;; *) PATH="/opt/node/bin:$PATH"; export PATH ;; esac
+        fi
+        rm -rf "$NODE_TMP"
+        NODE_TMP=""
+    fi
+    node --version
+    npm --version
+fi
+
+# ---- Python (optional, default true) ----------------------------------------
+case "${PYTHON:-true}" in
+    true|false) ;;
+    *) echo "Invalid value for python: ${PYTHON} (expected true or false)" >&2; exit 1 ;;
+esac
+if [ "${PYTHON:-true}" = "true" ]; then
+    PYTHON_VERSION="${PYTHONVERSION:-3.12}"
+    case "$PYTHON_VERSION" in
+        system|latest) ;;
+        *)
+            if ! printf '%s\n' "$PYTHON_VERSION" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+                echo "Invalid pythonVersion: $PYTHON_VERSION (expected X.Y, X.Y.Z, latest, or system)" >&2
+                exit 1
+            fi
+            ;;
+    esac
+
+    if [ "$PYTHON_VERSION" = "system" ]; then
+        command -v python3 >/dev/null 2>&1 || pkg_install python3
+    else
+        if command -v uv >/dev/null 2>&1; then
+            UV_BIN="$(command -v uv)"
+        else
+            UV_TMP="$(mktemp -d)"
+            curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$UV_TMP" UV_NO_MODIFY_PATH=1 sh
+            UV_BIN="$UV_TMP/uv"
+        fi
+        mkdir -p /opt/python /usr/local/bin
+        if [ "$PYTHON_VERSION" = "latest" ]; then
+            UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_BIN_DIR=/usr/local/bin \
+                "$UV_BIN" python install --default --force
+        else
+            UV_PYTHON_INSTALL_DIR=/opt/python UV_PYTHON_BIN_DIR=/usr/local/bin \
+                "$UV_BIN" python install --default --force "$PYTHON_VERSION"
+        fi
+        chmod -R a+rX /opt/python
+        if [ -n "$UV_TMP" ]; then
+            rm -rf "$UV_TMP"
+            UV_TMP=""
+        fi
+    fi
+    python3 --version
 fi
 
 # ---- runtime helpers ----------------------------------------------------------
@@ -181,6 +361,10 @@ if [ -n "$BUILD_NPM_CLIS" ]; then
     command -v npm >/dev/null 2>&1 || { echo "npm is required for:$BUILD_NPM_CLIS" >&2; exit 1; }
     # shellcheck disable=SC2086
     "$SHARE_DIR/bin/agents-install" $BUILD_NPM_CLIS
+    if [ -d /opt/node ]; then
+        chown -R "$REMOTE_USER:$REMOTE_GROUP" /opt/node/lib/node_modules /opt/node/bin
+        chmod -R a+rX /opt/node
+    fi
 fi
 
 # Link newly installed CLIs into /usr/local/bin so they are found without
@@ -200,7 +384,7 @@ rm -f "$BINS_BEFORE" "$BINS_AFTER"
 
 # Also put the per-user bin directories on PATH for login and interactive shells.
 cat > /etc/profile.d/agents-path.sh <<'PROFILE'
-for d in "$HOME/.local/bin" "$HOME/.opencode/bin" "$HOME/.amp/bin" /usr/local/share/agents/links; do
+for d in "$HOME/.local/bin" "$HOME/.opencode/bin" "$HOME/.amp/bin" /opt/node/bin /usr/local/share/agents/links; do
     case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$d:$PATH" ;; esac
 done
 export PATH
@@ -209,14 +393,6 @@ chmod 0644 /etc/profile.d/agents-path.sh
 if [ -f /etc/bash.bashrc ] && ! grep -q agents-path.sh /etc/bash.bashrc; then
     printf '\n[ -r /etc/profile.d/agents-path.sh ] && . /etc/profile.d/agents-path.sh\n' >> /etc/bash.bashrc
 fi
-
-BROWSER_TMP=""
-BLENDER_TMP=""
-cleanup_tmp() {
-    if [ -n "${BROWSER_TMP:-}" ]; then rm -rf "$BROWSER_TMP"; fi
-    if [ -n "${BLENDER_TMP:-}" ]; then rm -rf "$BLENDER_TMP"; fi
-}
-trap cleanup_tmp EXIT
 
 # ---- agent-browser ----------------------------------------------------------
 BROWSER_VERSION="${BROWSER:-0.41.2}"
@@ -351,6 +527,9 @@ if [ "${BLENDER:-false}" = "true" ]; then
     # Install headless Blender MCP server
     npm install -g --no-fund --no-audit "@el4cteo/rust-blender-mcp@${BLENDER_MCP_VERSION}"
     NPM_ROOT="$(npm root -g)"
+    if [ -d /opt/node ]; then
+        chown -R "$REMOTE_USER:$REMOTE_GROUP" /opt/node/lib/node_modules /opt/node/bin
+    fi
     chmod -R a+rX "$NPM_ROOT/@el4cteo"
     for b in "$NPM_ROOT/@el4cteo"/rust-blender-mcp-linux-*/bin/rust-blender-mcp; do
         if [ -f "$b" ]; then

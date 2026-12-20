@@ -1,19 +1,11 @@
 {
     "id": "agents",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "name": "AI agents",
-    "description": "AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, optionally Copilot, Amp, Gemini, Qwen) plus the tools agents rely on (ripgrep, fd, jq, gh, uv, sandbox, agent-browser, and optional Blender + headless Blender MCP). Works for any remote user.",
-
-    "dependsOn": {
-        "ghcr.io/devcontainers/features/python:1": {
-            "version": "3.12",
-            "installTools": false
-        },
-        "ghcr.io/devcontainers/features/node:1": {}
-    },
+    "description": "AI coding agent CLIs (Claude Code, Codex, Antigravity, OpenCode, Mistral Vibe, optionally Copilot, Amp, Gemini, Qwen) plus runtimes (Node.js, Python) and the tools agents rely on (ripgrep, fd, jq, gh, uv, sandbox, agent-browser, and optional Blender + headless Blender MCP). Works for any remote user.",
 
     "containerEnv": {
-        "PATH": "/usr/local/share/agents/links:${PATH}"
+        "PATH": "/usr/local/share/agents/links:/opt/node/bin:${PATH}"
     },
 
     "entrypoint": "/usr/local/share/agents/bin/agents-entrypoint",
@@ -111,6 +103,41 @@
             ],
             "default": "auto",
             "description": "Qwen Code (qwen): true = install at build, auto = enabled if its config exists in $HOME (e.g. a bind-mounted host dir; then installed at container start) or its command is already present, false = never. Its VS Code extension follows the same rule."
+        },
+        "node": {
+            "type": "boolean",
+            "default": true,
+            "description": "Install Node.js in install.sh (set false to skip if your base image already provides Node.js or you do not need it)."
+        },
+        "nodeVersion": {
+            "type": "string",
+            "default": "lts",
+            "proposals": [
+                "lts",
+                "26",
+                "24",
+                "22",
+                "latest",
+                "system"
+            ],
+            "description": "Node.js version (lts, latest, major like 24, major.minor, X.Y.Z, or system for distro package). Ignored when node is false."
+        },
+        "python": {
+            "type": "boolean",
+            "default": true,
+            "description": "Install Python in install.sh (set false to skip if your base image already provides Python or you do not need it)."
+        },
+        "pythonVersion": {
+            "type": "string",
+            "default": "3.12",
+            "proposals": [
+                "3.12",
+                "3.13",
+                "3.14",
+                "latest",
+                "system"
+            ],
+            "description": "Python version (X.Y, X.Y.Z, latest via uv python install, or system for distro package). Ignored when python is false."
         },
         "tools": {
             "type": "string",

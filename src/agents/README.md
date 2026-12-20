@@ -55,6 +55,21 @@ AI エージェントの CLI と VS Code 拡張機能、エージェントがよ
 - Gemini CLI は、無料枠と Google AI Pro/Ultra が 2026 年 6 月に Antigravity CLI へ移りました。Gemini CLI を使うのは Code Assist Standard/Enterprise か API キーの場合です。
 - Amp の設定フォルダの場所は公式資料で確認できていません。
 
+## ランタイム（Node.js / Python）
+
+Node.js と Python は外部 feature の `dependsOn` ではなく、`install.sh` から直接インストールします。ベースイメージにすでに入っている場合や不要な場合は `false` でスキップできます。
+
+| オプション | 既定値 | 内容 |
+| --- | --- | --- |
+| `node` | `true` | `install.sh` で Node.js をインストールする。`false` でスキップ |
+| `nodeVersion` | `lts` | Node.js のバージョン（`lts`、`latest`、`26`・`24`・`22` などのメジャー指定、`X.Y`、`X.Y.Z`、またはディストロパッケージを入れる `system`）。`node` が `false` のときは無視される |
+| `python` | `true` | `install.sh` で Python をインストールする。`false` でスキップ |
+| `pythonVersion` | `3.12` | Python のバージョン（`3.12`・`3.13`・`3.14` などの `X.Y`、`X.Y.Z`、`latest`、`system`）。`python` が `false` のときは無視される |
+
+- **Node.js**: 公式配布バイナリ（SHA-256 検証付き）を `/opt/node` に展開し、`/usr/local/bin` にリンクします。`/opt/node` はリモートユーザー所有にするため、`gemini` や `qwen` の `npm install -g` も非 root ユーザーのまま動きます。
+- **Python**: `uv python install --default --force` で `/opt/python` に導入し、`/usr/local/bin/python`・`python3` にリンクします（`tools` で `uv` を外していてもインストール時のみ一時的に使って削除します）。`system` 指定時はディストロの `python3` パッケージを入れます。
+- `node: false` にした場合、`gemini`・`qwen` や `blender: true` を使うにはベースイメージ側に `npm` が必要です。
+
 ## 道具
 
 | オプション | 既定値 | 内容 |
@@ -130,5 +145,4 @@ AI エージェントの CLI と VS Code 拡張機能、エージェントがよ
 
 - `~/.local/share/opencode` のように下の階層だけをマウントしても `~/.local` が root の所有にならないよう、`~/.local`、`~/.config`、`~/.cache` はビルド時にユーザーの所有で作っておきます。既に root の所有になっている場合は、起動時に `sudo` で親フォルダだけを直します。
 - ユーザー名は問いません。CLI はリモートユーザーのホームにインストールされ、`/usr/local/bin` か `/usr/local/share/agents/links` にリンクされるので、`PATH` の設定に頼らず見つかります。
-- Node.js（`ghcr.io/devcontainers/features/node`）と Python 3.12（`ghcr.io/devcontainers/features/python`）に依存します。
 - 手動で実行できるコマンド: `agents-sync [プロジェクトルート]`（自動インストールとスキル・MCP 設定の同期）、`agents-mcp [status|snippet|sync]`（MCP サーバーの状態確認・設定スニペット出力・手動同期）、`agents-extensions`（エディタ拡張機能のインストール）、`agents-install <cli>...`
